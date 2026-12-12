@@ -227,7 +227,7 @@ class ThermoLangevin(Thermostat):
             name="T_on_sm", func=self.get_T_on_sm, dependencies=[self._T, self._sm]
         )
 
-    def step(self):
+    def step(self, prefetch=None):
         """Updates the bound momentum vector with a langevin thermostat."""
 
         # This performs the following steps
@@ -242,7 +242,11 @@ class ThermoLangevin(Thermostat):
         p = dstrip(self.p) * dstrip(self.T_on_sm)
 
         deltah = noddot(p, p) / (self.T**2)  # must correct for the "pre-damping"
-        p += self.S * self.prng.gvec(len(p))  # random part (in ms coordinates)
+        scale = self.S
+        noise = (
+            self.prng.gvec(len(p)) if prefetch is None else prefetch.take(self, len(p))
+        )
+        p += scale * noise  # random part (in ms coordinates)
         deltah -= noddot(p, p)  # new energy
 
         self.p[:] = p * dstrip(
@@ -446,12 +450,15 @@ class ThermoPILE_L(Thermostat):
         """Multiplies centroid temperature by nbeads"""
         return self.nm.nbeads * self.pilect
 
-    def step(self):
+    def step(self, prefetch=None):
         """Updates the bound momentum vector with a PILE thermostat."""
 
         # super-cool! just loop over the thermostats! it's as easy as that!
         for t in self._thermos:
-            t.step()
+            if prefetch is None:
+                t.step()
+            else:
+                t.step(prefetch=prefetch)
 
 
 dproperties(ThermoPILE_L, ["tau", "pilescale", "pilect", "npilect", "tauk"])

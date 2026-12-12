@@ -44,9 +44,14 @@ coordinates and neighbors. Physical distance and cutoff tests use FP64, and
 edge vectors are FP32. The skin is normally `0.2 * rcut`. A density-based
 capacity estimate selects `0.05 * rcut` when the normal estimate exceeds 256
 neighbors per atom, the smaller estimate fits within 256, and the cell satisfies
-the smaller skin's size condition. The table is rebuilt on the first call,
-when the batch shape or cell changes, or when any atom moves at least half the
-skin from the last build. A capacity overflow creates a larger table. With
+the smaller skin's size condition. The first call or a batch shape or cell
+change rebuilds all tables. At fixed shape and cell, a displacement of at
+least half the skin triggers a refresh. Without source CSR, only the affected
+beads send extra coordinates for this refresh. Each bead keeps its own last
+build positions. Overflow rebuilds the whole batch with a larger table before
+evaluating any forces. Source CSR and heat-current tables refresh together.
+For batches of eight or more without source CSR, active edges use a packed
+bit mask instead of staging all candidate vectors. With
 `radius = rcut + skin`, the coarse search uses FP32 when all box sides
 satisfy `2 * radius * (1 + 2**-12) < side <= 128 * radius` and the squared
 search radii fit the normal FP32 range. It folds coordinates in FP64 before
@@ -59,6 +64,13 @@ evaluation on the Triton path. Rebuilds reuse the captured graph while the
 table fits in the same buffers. Replacing the table or changing the batch
 shape or cell triggers a new capture. Returned results are independent of the
 replay buffers.
+
+For single-system OBABO NVT, the CPU can draw the second half-step's
+Langevin noise during the GPU force evaluation. This also works with PILE-L.
+It requires one full-system, full-bead DPA4C batch, one integration level,
+one random stream, non-threaded execution and no bias or fixed atoms.
+Thermostat updates keep their original order. If execution stops during a
+step, unused draws are rolled back. Other configurations use ordinary draws.
 
 When Triton is unavailable or these conditions do not hold, the general
 neighbor path supports multiple periodic images and may construct the table on

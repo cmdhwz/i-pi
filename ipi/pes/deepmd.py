@@ -78,7 +78,7 @@ class DeepMD_driver(Dummy_driver):
             if not isinstance(pos, list) or not cell or len(cell) != len(pos):
                 raise ValueError("cell and pos must be nonempty lists of equal length")
             cells = np.asarray(cell, dtype=np.float64)
-            coords = np.asarray(pos, dtype=np.float64)
+            coords = np.array(pos, dtype=np.float64, order="C", copy=True)
         else:
             if isinstance(pos, list):
                 raise ValueError("cell and pos must both be lists for a batch")
@@ -93,7 +93,10 @@ class DeepMD_driver(Dummy_driver):
         if not np.isfinite(cells).all() or not np.isfinite(coords).all():
             raise ValueError("Non-finite cell or positions")
         cells = np.ascontiguousarray(cells.transpose(0, 2, 1) * _BOHR)
-        coords = np.ascontiguousarray(coords * _BOHR)
+        if batched:
+            coords *= _BOHR
+        else:
+            coords = np.ascontiguousarray(coords * _BOHR)
         if self.backend == "deepmd":
             energy, force, virial = self.impl.eval(
                 coords, cells, self.atom_types, atomic=False

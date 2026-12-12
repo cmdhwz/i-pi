@@ -109,6 +109,12 @@ class System:
             simul.output_maker,
         )
 
+        configure_overlap = getattr(
+            getattr(self.motion, "integrator", None), "configure_overlap", None
+        )
+        if configure_overlap is not None:
+            configure_overlap(simul)
+
         dpipe(self.nm._omegan2, self.forces._omegan2)
 
         self.init.init_stage2(self)

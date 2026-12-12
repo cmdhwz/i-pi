@@ -118,6 +118,7 @@ class DPA4C:
         )
         self._heat_enabled = False
         self.sample_heat = False
+        self._overlap_callback = None
         self._heat_data = None
         self._heat_masses = None
         self._heat_masses_device = None
@@ -315,7 +316,13 @@ class DPA4C:
         self._eval_graph_stream = stream
         with torch.cuda.device(self.device), torch.cuda.stream(stream):
             graph.replay()
-        stream.synchronize()
+        callback = getattr(self, "_overlap_callback", None)
+        self._overlap_callback = None
+        try:
+            if callback is not None:
+                callback(batch, atoms)
+        finally:
+            stream.synchronize()
         self._heat_data = atomic if sampled else None
         return host_output.numpy().copy()
 

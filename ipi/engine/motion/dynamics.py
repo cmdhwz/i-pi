@@ -10,6 +10,8 @@ appropriate conserved energy quantity for the ensemble of choice.
 # i-PI Copyright (C) 2014-2015 i-PI developers
 # See the "licenses" directory for full license information.
 
+import threading
+
 import numpy as np
 
 from ipi.engine.motion import Motion
@@ -523,6 +525,50 @@ class NVEIntegrator(DummyIntegrator):
         self.mtsprop(0)
 
 
+class _ThermostatPrefetch:
+    """One-step transaction for Langevin draws made during a CUDA replay."""
+
+    def __init__(self, prng, thermos, sizes, batch, atoms):
+        self.prng = prng
+        self.thermos = thermos
+        self.sizes = sizes
+        self.batch, self.atoms = batch, atoms
+        self.state = None
+        self.values = []
+        self.consumed = 0
+
+    def prepare(self, batch, atoms):
+        if batch != self.batch or atoms != self.atoms:
+            return
+        self.state = self.prng.state
+        try:
+            self.values = [self.prng.gvec(size) for size in self.sizes]
+        except BaseException:
+            self.prng.state = self.state
+            self.state = None
+            raise
+
+    def take(self, thermostat, size):
+        i = self.consumed
+        if (
+            i >= len(self.values)
+            or thermostat is not self.thermos[i]
+            or size != self.sizes[i]
+        ):
+            raise RuntimeError("Unexpected prefetched thermostat draw")
+        self.consumed += 1
+        return self.values[i]
+
+    def close(self):
+        if self.state is not None and self.consumed != len(self.sizes):
+            self.prng.state = self.state
+            for size in self.sizes[: self.consumed]:
+                self.prng.gvec(size)
+        self.values = []
+        self.state = None
+        self.consumed = 0
+
+
 class NVTIntegrator(NVEIntegrator):
     """Integrator object for constant temperature simulations.
 
@@ -534,10 +580,85 @@ class NVTIntegrator(NVEIntegrator):
         thermostat: A thermostat object to keep the temperature constant.
     """
 
-    def tstep(self):
+    def configure_overlap(self, simul):
+        """Select the narrow, single-system replay case once at binding."""
+        from ipi.engine.forcefields import FFDirect
+        from ipi.engine.smotion import Smotion
+        from ipi.engine.thermostats import ThermoLangevin, ThermoPILE_L
+        from ipi.utils.prng import Random
+
+        self._overlap_plan = None
+        if (
+            type(self) is not NVTIntegrator
+            or simul.threading
+            or len(simul.syslist) != 1
+            or len(simul.fflist) != 1
+            or (simul.smotion is not None and type(simul.smotion) is not Smotion)
+            or self.splitting != "obabo"
+            or not np.array_equal(self.nmts, [1])
+            or self.ensemble.has_bias
+            or len(self.fixatoms_dof)
+            or len(self.nm.open_paths)
+            or len(self.nm.bosons)
+        ):
+            return
+        ff = next(iter(simul.fflist.values()))
+        if (
+            type(ff) is not FFDirect
+            or ff.threaded
+            or ff.pes != "deepmd"
+            or ff.driver.backend != "dpa4c"
+            or ff.batch_size != self.beads.nbeads
+            or len(ff.active) != 1
+            or ff.active[0] != -1
+            or len(self.forces.mforces) != 1
+            or self.forces.mforces[0].ff is not ff
+            or self.forces.mforces[0].nbeads != self.beads.nbeads
+            or not self.forces.mrpc[0].noop
+        ):
+            return
+        from ipi.pes.dp_tools.canonical import DPA4C
+
+        impl = ff.driver.impl
+        if (
+            type(impl) is not DPA4C
+            or getattr(getattr(impl, "device", None), "type", None) != "cuda"
+            or not getattr(impl, "_graph_enabled", False)
+        ):
+            return
+        thermostat = self.thermostat
+        if type(thermostat) is ThermoLangevin and self.beads.nbeads == 1:
+            thermos = [thermostat]
+        elif type(thermostat) is ThermoPILE_L:
+            thermos = thermostat._thermos
+        else:
+            return
+        if (
+            type(self.prng) is not Random
+            or self.prng.n_threads != 1
+            or getattr(self.prng.gvec, "__func__", None) is not Random.gvec_serial
+            or len(thermos) != self.beads.nbeads
+            or any(
+                type(t) is not ThermoLangevin
+                or t.prng is not self.prng
+                or len(t.p) != 3 * self.beads.natoms
+                for t in thermos
+            )
+        ):
+            return
+        sizes = [3 * self.beads.natoms] * len(thermos)
+        prefetch = _ThermostatPrefetch(
+            self.prng, thermos, sizes, self.beads.nbeads, self.beads.natoms
+        )
+        self._overlap_plan = (impl, prefetch, threading.get_ident())
+
+    def tstep(self, prefetch=None):
         """Velocity Verlet thermostat step"""
 
-        self.thermostat.step()
+        if prefetch is None:
+            self.thermostat.step()
+        else:
+            self.thermostat.step(prefetch=prefetch)
 
     def step(self, step=None):
         """Does one simulation time step."""
@@ -548,11 +669,26 @@ class NVTIntegrator(NVEIntegrator):
             self.pconstraints()
 
             # forces are integerated for dt with MTS.
-            self.mtsprop(0)
-
-            # thermostat is applied for dt/2
-            self.tstep()
-            self.pconstraints()
+            plan = getattr(self, "_overlap_plan", None)
+            if (
+                plan is None
+                or threading.get_ident() != plan[2]
+                or plan[0]._eval_graph is None
+                or plan[0]._eval_graph_owner is not plan[0].neighbors._orthogonal
+            ):
+                self.mtsprop(0)
+                self.tstep()
+                self.pconstraints()
+            else:
+                impl, prefetch, _ = plan
+                impl._overlap_callback = prefetch.prepare
+                try:
+                    self.mtsprop(0)
+                    self.tstep(prefetch if prefetch.state is not None else None)
+                    self.pconstraints()
+                finally:
+                    impl._overlap_callback = None
+                    prefetch.close()
 
         elif self.splitting == "baoab":
             self.mtsprop_ba(0)

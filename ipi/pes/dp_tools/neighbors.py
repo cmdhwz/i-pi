@@ -166,11 +166,18 @@ class Neighbors:
             and np.array_equal(cells, self._cells)
         )
         displacement = coords - self._coords if same else None
-        if same and not np.any(
-            np.einsum("...i,...i->...", displacement, displacement)
-            >= (self.skin / 2) ** 2
-        ):
-            return False
+        if same:
+            moved = (
+                np.einsum("...i,...i->...", displacement, displacement)
+                >= (self.skin / 2) ** 2
+            )
+            if len(coords) == 1:
+                if not np.any(moved):
+                    return False
+            else:
+                dirty = np.any(moved, axis=1)
+                if not np.any(dirty):
+                    return False
         self._graph = None
         self._graph_input = None
         self._graph_output = None
@@ -205,14 +212,27 @@ class Neighbors:
                             width = short
                     fast = np.all(lengths > 2 * (self.rcut + self.skin))
         if fast:
-            self._rebuild_x = torch.as_tensor(coords, device=self.device)
             radius = self.rcut + self.skin
+            partial = (
+                previous is not None
+                and len(coords) > 1
+                and not self.source_csr
+                and not np.all(dirty)
+            )
             if previous is not None:
-                maximum = previous.rebuild(self._rebuild_x)
+                if partial:
+                    beads = np.flatnonzero(dirty)
+                    selected = torch.as_tensor(coords[beads], device=self.device)
+                    maximum = previous.rebuild(selected, beads=beads)
+                else:
+                    self._rebuild_x = torch.as_tensor(coords, device=self.device)
+                    maximum = previous.rebuild(self._rebuild_x)
                 if maximum > previous.width:
                     width = ((maximum + 31) // 32) * 32
                     previous = None
             if previous is None:
+                if self._rebuild_x is None:
+                    self._rebuild_x = torch.as_tensor(coords, device=self.device)
                 self._orthogonal = OrthogonalNeighbors(
                     self._rebuild_x,
                     cells,
@@ -221,7 +241,11 @@ class Neighbors:
                     width,
                     source_csr=self.heat_current,
                 )
-            self._coords = coords.copy()
+                self._coords = coords.copy()
+            elif partial:
+                self._coords[beads] = coords[beads]
+            else:
+                self._coords = coords.copy()
             self._cells = cells.copy()
         else:
             self._orthogonal = None

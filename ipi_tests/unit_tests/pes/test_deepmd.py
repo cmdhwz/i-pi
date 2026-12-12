@@ -87,6 +87,36 @@ class DeepMDTest(unittest.TestCase):
         np.testing.assert_allclose(driver.impl.received[1][0], self.cell.T * _BOHR)
         np.testing.assert_allclose(result[2], np.arange(9).reshape(3, 3).T / _HARTREE)
 
+    def test_readonly_inputs_and_repeated_results(self):
+        driver = DeepMD_driver("model.pb", str(self.path))
+        pos = self.pos.copy()
+        cell = self.cell.copy()
+        pos.setflags(write=False)
+        cell.setflags(write=False)
+        initial_pos, initial_cell = pos.copy(), cell.copy()
+        original_eval = driver.impl.eval
+
+        def checked_eval(coords, cells, atom_types, atomic=False):
+            self.assertTrue(coords.flags.c_contiguous)
+            self.assertTrue(coords.flags.writeable)
+            self.assertFalse(np.shares_memory(coords, pos))
+            return original_eval(coords, cells, atom_types, atomic=atomic)
+
+        driver.impl.eval = checked_eval
+        first = driver([cell, cell], [pos, pos])
+        saved = [(result[0], result[1].copy(), result[2].copy()) for result in first]
+        single = driver(cell, pos)
+        second = driver([cell, cell], [pos, pos])
+        np.testing.assert_array_equal(pos, initial_pos)
+        np.testing.assert_array_equal(cell, initial_cell)
+        for old, expected, new in zip(first, saved, second, strict=True):
+            self.assertEqual(old[0], expected[0])
+            np.testing.assert_array_equal(old[1], expected[1])
+            np.testing.assert_array_equal(old[2], expected[2])
+            self.assertFalse(np.shares_memory(old[1], new[1]))
+            self.assertFalse(np.shares_memory(old[2], new[2]))
+        self.assertFalse(np.shares_memory(single[1], first[0][1]))
+
     def test_errors(self):
         driver = DeepMD_driver("m", str(self.path))
         for cell, pos in [
