@@ -576,6 +576,43 @@ class FFDirect(ForceField):
                 if self._batch_idle_cycles >= self._batch_idle_threshold:
                     self.launch_batch()
 
+    def queue(self, atoms, cell, reqid=-1, template=None):
+        if (
+            self.pes != "deepmd"
+            or self.threaded
+            or self.active[0] != -1
+            or template is not None
+        ):
+            return super().queue(atoms, cell, reqid, template)
+
+        with self._threadlock:
+            pos = dstrip(atoms.q).copy()
+            if self.dopbc:
+                cell.array_pbc(pos)
+            now = time.time()
+            fields = {
+                "id": reqid,
+                "pos": pos,
+                "cell": (dstrip(cell.h).copy(), None),
+                "result": None,
+                "status": "Running",
+                "start": -1,
+                "t_queued": now,
+                "t_dispatched": now,
+                "t_finished": 0,
+            }
+            request = ForceRequest(fields)
+            self.requests.append(request)
+            self.evaluate(request)
+            return request
+
+    def flush_sync_deepmd(self, request):
+        """Complete a partial synchronous DeePMD batch before a wait."""
+        if self.pes == "deepmd" and not self.threaded:
+            with self._threadlock:
+                if request["status"] == "Running" and request in self.request_batch:
+                    self.launch_batch()
+
     def _process_results(self, results, request):
         # ensure shapes, apply the offset and parse the extra string
         results[0] -= self.offset

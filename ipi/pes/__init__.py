@@ -114,6 +114,8 @@ __drivers__ = {}
 # Iterate through all modules in the current package folder to detect
 # available PES drivers
 for loader, module_name, is_pkg in pkgutil.iter_modules(__path__):
+    if is_pkg:
+        continue
     spec = importlib.util.find_spec(f"{__package__}.{module_name}")
     if not spec or not spec.origin or not spec.origin.endswith(".py"):
         continue

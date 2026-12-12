@@ -164,6 +164,12 @@ class ForceBead:
 
         # sleeps until the request has been evaluated
         request = self.request
+        if (
+            request["status"] != "Done"
+            and getattr(self.ff, "pes", None) == "deepmd"
+            and not self.ff.threaded
+        ):
+            self.ff.flush_sync_deepmd(request)
         latency = self.ff.latency
         while request["status"] != "Done":
             if request["status"] == "Exit" or softexit.triggered:
@@ -791,6 +797,12 @@ class Forces:
         # creates new force objects, possibly acting on contracted path
         # representations. note that this new object is always created even if no contraction is required.
         for fc in self.fcomp:
+            ff = fflist.get(fc.ffield)
+            if getattr(ff, "pes", None) == "deepmd":
+                if list(dstrip(beads.names)) != ff.driver.symbols:
+                    raise ValueError(
+                        "Atom names and order must match the DeePMD XYZ template"
+                    )
             # creates an automatically-updated contracted beads object
             newb = fc.nbeads
             # if the number of beads for this force component is unspecified,
