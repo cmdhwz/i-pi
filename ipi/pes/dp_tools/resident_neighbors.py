@@ -89,8 +89,48 @@ def _rebuild(
         )
 
 
+@triton.jit
+def _build_reverse(
+    CAND,
+    DIRTY,
+    REVERSE,
+    OVERFLOW,
+    N: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    bead, atom = row // N, row % N
+    if tl.load(DIRTY + bead):
+        k = tl.arange(0, BLOCK)
+        encoded = tl.load(CAND + row * WIDTH + k, k < WIDTH, other=-1)
+        valid = (k < WIDTH) & (encoded >= 0)
+        neighbor = encoded & 4095
+        other_row = bead * N + tl.where(valid, neighbor, 0)
+        lo = tl.full((BLOCK,), 0, tl.int32)
+        hi = tl.full((BLOCK,), WIDTH, tl.int32)
+        while tl.sum((lo < hi).to(tl.int32), 0) > 0:
+            mid = (lo + hi) // 2
+            entry = tl.load(
+                CAND + other_row * WIDTH + mid, valid & (mid < WIDTH), other=-1
+            )
+            key = tl.where(entry >= 0, entry & 4095, N)
+            advance = (lo < hi) & (key < atom)
+            hi = tl.where((lo < hi) & ~advance, mid, hi)
+            lo = tl.where(advance, mid + 1, lo)
+        entry = tl.load(CAND + other_row * WIDTH + lo, valid & (lo < WIDTH), other=-1)
+        found = valid & (entry >= 0) & ((entry & 4095) == atom)
+        tl.store(
+            REVERSE + row * WIDTH + k,
+            tl.where(found, other_row * WIDTH + lo, -1),
+            k < WIDTH,
+        )
+        missing = tl.sum((valid & ~found).to(tl.int32), 0) > 0
+        tl.atomic_or(OVERFLOW + bead, missing.to(tl.int32) * 2)
+
+
 class ResidentNeighbors:
-    def __init__(self, coords, cells, rcut, skin, width=None):
+    def __init__(self, coords, cells, rcut, skin, width=None, *, heat=False):
         if (
             skin <= 0
             or not (
@@ -103,6 +143,9 @@ class ResidentNeighbors:
         self.owner = OrthogonalNeighbors(
             coords, cells, rcut + skin, rcut, width, source_csr=False
         )
+        self.owner._resident_mask_source = True
+        if self.n >= 2048:
+            self.owner.compact = "mask"
         if not self.owner._wide:
             raise ValueError(
                 "resident neighbor build requires the conservative FP32 wide path"
@@ -111,11 +154,37 @@ class ResidentNeighbors:
         self.wrapped = torch.empty_like(coords, dtype=torch.float32)
         self.dirty = torch.empty(self.b, dtype=torch.bool, device=coords.device)
         self.overflow = torch.zeros(self.b, dtype=torch.int32, device=coords.device)
+        self.heat = heat
+        if heat:
+            rows = self.b * self.n
+            self.owner.reverse_order = torch.empty(
+                rows * self.owner.width, dtype=torch.int64, device=coords.device
+            )
+            self.owner.reverse_rows = (
+                torch.arange(rows + 1, dtype=torch.int64, device=coords.device)
+                * self.owner.width
+            )
+            self.dirty.fill_(True)
+            self._update_reverse()
         self.threshold = torch.tensor(
             skin * (1 - 1e-12), dtype=torch.float64, device=coords.device
         )
 
-    def graph(self, coords):
+    def _update_reverse(self):
+        _build_reverse[(self.b * self.n,)](
+            self.owner.candidates,
+            self.dirty,
+            self.owner.reverse_order,
+            self.overflow,
+            self.n,
+            self.owner.width,
+            triton.next_power_of_2(self.owner.width),
+            num_warps=4,
+        )
+
+    def graph(self, coords, sample_source=False):
+        if sample_source and not self.heat:
+            raise ValueError("source CSR requires heat=True")
         block = triton.next_power_of_2(max(self.n, self.owner.width))
         _prepare[(self.b,)](
             coords,
@@ -142,4 +211,6 @@ class ResidentNeighbors:
             block,
             num_warps=4,
         )
-        return self.owner(coords.reshape(-1, 3), False)
+        if self.heat:
+            self._update_reverse()
+        return self.owner(coords.reshape(-1, 3), sample_source)

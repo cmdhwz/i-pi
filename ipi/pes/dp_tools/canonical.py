@@ -27,6 +27,24 @@ def _load_package(loader, model, device):
     return loader(str(model), **options), "run_single_threaded" in parameters
 
 
+def reduce_heat_current(velocity, masses, atom_energy, atom_virial, velocity_au):
+    """Reduce atomic terms on device; velocity is in Å/fs, mass in atomic units."""
+    batch, atoms, _ = velocity.shape
+    kinetic = 0.5 * masses[None, :] * (velocity_au * velocity_au).sum(dim=-1) * _HARTREE
+    convective = (
+        (kinetic + atom_energy.reshape(batch, atoms).to(torch.float64))[..., None]
+        * velocity
+    ).sum(dim=1)
+    # With x = R_src(j) - R_dst(i), DeePMD assigns -dU_i/dx ⊗ x to
+    # atom j. Contract its first index with v_j before summing over j.
+    potential = torch.einsum(
+        "bni,bnij->bj",
+        velocity,
+        atom_virial.reshape(batch, atoms, 3, 3).to(torch.float64),
+    )
+    return torch.stack((convective, potential), dim=1)
+
+
 class DPA4C:
     def __init__(
         self,
@@ -196,26 +214,13 @@ class DPA4C:
                 self._heat_masses_device = torch.as_tensor(masses, device=self.device)
             v = torch.as_tensor(velocity, device=self.device)
             v_user = v * (unit_to_user("velocity", "m/s", 1.0) * 1e-5)
-            # Velocity and mass enter in i-PI atomic units; kinetic energy is
-            # converted to eV and velocity to Å/fs before the current sum.
-            kinetic = (
-                0.5 * self._heat_masses_device[None, :] * (v * v).sum(dim=-1) * _HARTREE
+            result = (
+                reduce_heat_current(
+                    v_user, self._heat_masses_device, atom_energy, atom_virial, v
+                )
+                .cpu()
+                .numpy()
             )
-            convective = (
-                (kinetic + atom_energy.reshape(batch, atoms).to(torch.float64))[
-                    ..., None
-                ]
-                * v_user
-            ).sum(dim=1)
-            # For x = R_src(j) - R_dst(i), g = dU_i/dx and DeePMD's
-            # W_j = -sum_i(g ⊗ x). Thus v_j^T W_j is the potential-current
-            # term; transposing W before left multiplication changes it.
-            potential = torch.einsum(
-                "bni,bnij->bj",
-                v_user,
-                atom_virial.reshape(batch, atoms, 3, 3).to(torch.float64),
-            )
-            result = torch.stack((convective, potential), dim=1).cpu().numpy()
         if not np.isfinite(result).all():
             raise ValueError("Non-finite heat current")
         return result

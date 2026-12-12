@@ -261,14 +261,24 @@ def _compact(
 
 @triton.jit(do_not_specialize=["WIDTH"])
 def _compact_mask(
-    X, L, CAND, MASK, ROWS, SRC, VEC, N: tl.constexpr, WIDTH, BLOCK: tl.constexpr
+    X,
+    L,
+    CAND,
+    MASK,
+    ROWS,
+    SRC,
+    VEC,
+    N: tl.constexpr,
+    WIDTH,
+    BLOCK: tl.constexpr,
+    EDGE_MAP=None,
 ):
     row = tl.program_id(0)
     k = tl.arange(0, BLOCK)
     good, source, dx, dy, dz = _geometry(X, L, CAND, N, WIDTH, BLOCK)
     bits = tl.load(MASK + row * (BLOCK // 32) + k // 32).to(tl.uint32)
     valid = good & (((bits >> (k % 32).to(tl.uint32)) & 1) != 0)
-    _write_edges(ROWS, SRC, VEC, WIDTH, source, dx, dy, dz, valid, BLOCK)
+    _write_edges(ROWS, SRC, VEC, WIDTH, source, dx, dy, dz, valid, BLOCK, EDGE_MAP)
 
 
 @triton.jit
@@ -280,8 +290,8 @@ def _reverse(
     start = tl.load(ENDS + source)
     end = tl.load(ENDS + source + 1)
     candidate = tl.load(ORDER + start + k, start + k < end, other=0)
-    edge = tl.load(EDGE_MAP + candidate, start + k < end, other=-1)
-    valid = (start + k < end) & (edge >= 0)
+    edge = tl.load(EDGE_MAP + candidate, (start + k < end) & (candidate >= 0), other=-1)
+    valid = (start + k < end) & (candidate >= 0) & (edge >= 0)
     if FILL:
         rank = tl.cumsum(valid.to(tl.int32), 0) - 1
         position = tl.load(ROWS + source) + rank
@@ -513,9 +523,11 @@ class OrthogonalNeighbors:
         if getattr(self, "compact", "auto") == "cache":
             use_mask = False
         elif getattr(self, "compact", "auto") == "mask":
-            if sample_source:
+            if sample_source and not getattr(self, "_resident_mask_source", False):
                 raise ValueError("mask compaction does not support source CSR")
             use_mask = True
+        if use_mask and getattr(self, "_resident_mask_source", False):
+            block = max(32, block)
         mask = temp_source = temp_vectors = None
         if use_mask:
             mask = torch.empty(
@@ -563,6 +575,7 @@ class OrthogonalNeighbors:
                 self.n,
                 self.width,
                 block,
+                edge_map,
                 num_warps=2,
             )
         else:

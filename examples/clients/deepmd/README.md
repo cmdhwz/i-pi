@@ -170,6 +170,64 @@ Trapezoidal integration uses the sample interval and each trajectory's
 1/(k_B T² V) before averaging. The resulting running integrals require
 separate convergence and uncertainty checks.
 
+## Independent classical NVE batches from NVT frames
+
+Use [deepmd_nve_batch.py](../../../tools/py/deepmd_nve_batch.py) for
+fixed-cell, unconstrained NVE with one DeePMD potential. Each selected frame
+initializes one independent trajectory. There are no ring-polymer springs,
+thermostats or shared velocity constraints. Supply a continuous extended XYZ
+with an atom count, a header like the following and one row per atom in
+each frame.
+
+```text
+Lattice="30 0 0 0 30 0 0 0 30" Properties=species:S:1:pos:R:3:vel:R:3:mass:R:1 pbc="T T T" velocity_unit=Angstrom/fs
+```
+
+Use Å for positions and lattice **rows**, Å/fs for full-step velocities
+and amu for masses. A positions-only file is insufficient. Without a mass
+column, i-PI element masses are used. Keep atom order, species and masses
+identical across frames. Each trajectory retains its own cell and initial
+velocity. Use `--remove-com` to subtract the mass-weighted velocity once
+per trajectory. Use `--start 0 --every 10 --stop 100` to select frames
+0, 10, …, 90. The last batch can be smaller.
+
+```sh
+python tools/py/deepmd_nve_batch.py nvt.xyz --model full.pt2 \
+  --op-library /path/to/libdeepmd_op_pt.so --batch-size 4 \
+  --dt-fs 0.1 --steps 10000 --stride 5 --max-lag 1000 \
+  --temperature-K 300 --output nve_hac.npz --restart-out final.xyz
+```
+
+Omit `--max-lag` and `--temperature-K` for dynamics only. For HAC use a
+full model with atomic energy and virial, as above. The temperature option
+only sets the Green–Kubo normalization. By default the code uses each
+trajectory's sampled kinetic temperature. `--stride` counts integration
+steps. The inclusive maximum lag must be less than `steps // stride`.
+The restart XYZ contains the final states. A continuation starts new
+current records and correlation windows. Use fresh output paths.
+
+One process loads a single model and advances a batch with one batched
+force call per step after initialization. The default DPA4C backend runs
+FP64 velocity Verlet and sampled current reductions on the GPU for eligible
+orthorhombic cells with Triton and up to 4096 atoms. It reuses per-trajectory
+neighbor lists, with separate CUDA graphs for ordinary and sampled steps
+where available. Other supported cells use host integration with batched
+forces. For other DeePMD models use `--backend deepmd` and a compatible
+DeepPot installation. That path uses host integration and a multi-frame
+DeepPot call. Generic HAC requires a short-range non-spin energy model
+with the atomic virial attribution described above. Check the convention
+for your model. Choose a batch size that fits the available device memory.
+
+The NPZ contains `frame_index`, final `positions_A`, `velocities_A_per_fs`,
+`cells_A`, masses, temperatures and initial/final energies. With HAC, the
+three `*_eV_A_per_fs` arrays contain convective, potential and total
+currents. A batched, zero-padded CPU FFT correlates each trajectory
+separately. `hac_eV2_A2_per_fs2` and `conductivity_W_per_mK` have shape
+[trajectories, lags including zero, 3, 3]. The `_mean` and `_sem` arrays
+summarize those per-trajectory results. Nearby NVT frames can be correlated,
+so space the frames appropriately before interpreting the standard errors.
+Host memory must accommodate the selected trajectories' output arrays.
+
 ## Optional DPA4C optimizations
 
 Set `batch_size` to the full bead count. Choose at most one of the following
