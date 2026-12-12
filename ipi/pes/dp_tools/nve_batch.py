@@ -28,6 +28,8 @@ class BatchNVE:
         if not self.symbols:
             raise ValueError("at least one atom is required")
         self.backend, self.heat, self.graph = backend, bool(heat), bool(graph)
+        self._resident_stream = None
+        self._graph_pool_owners = {}
         if backend == "dpa4c":
             from .canonical import DPA4C
 
@@ -283,7 +285,9 @@ class BatchNVE:
             return None
         b, n, _ = q.shape
         caller = torch.cuda.current_stream(model.device)
-        stream = torch.cuda.Stream(device=model.device)
+        if self._resident_stream is None:
+            self._resident_stream = torch.cuda.Stream(device=model.device)
+        stream = self._resident_stream
         stream.wait_stream(caller)
         with (
             torch.cuda.device(model.device),
@@ -362,8 +366,13 @@ class BatchNVE:
                             else None
                         )
                         graph = torch.cuda.CUDAGraph()
+                        owner = self._graph_pool_owners.get(sample)
+                        # The previous batch has finished, so its pool can be reused.
+                        pool = owner.pool() if owner is not None else None
                         try:
-                            graph.capture_begin(capture_error_mode="thread_local")
+                            graph.capture_begin(
+                                pool=pool, capture_error_mode="thread_local"
+                            )
                             try:
                                 advance(sample, current)
                             finally:
@@ -375,6 +384,7 @@ class BatchNVE:
                             )
                             stream.synchronize()
                             return None
+                        self._graph_pool_owners[sample] = graph
                         graphs[sample] = (graph, current)
                 if step % 100 == 0 and bool(neighbors.overflow.any().item()):
                     warnings.warn(

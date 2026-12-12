@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -19,6 +21,44 @@ def test_graph_setting_controls_dpa4c_fallback(monkeypatch, graph, initial, expe
     monkeypatch.setattr(canonical, "DPA4C", FakeDPA4C)
     obj = BatchNVE("unused", ["H"], graph=graph)
     assert obj.model._graph_enabled is expected
+
+
+def test_resident_graph_pool_reused_for_new_batch():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+
+    class ZeroModel:
+        device = torch.device("cuda", torch.cuda.current_device())
+        source_csr = False
+        _graph_enabled = True
+        neighbors = SimpleNamespace(rcut=2.0)
+
+        def _set_batch(self, batch, atoms):
+            pass
+
+        def _pack(self, graph, batch, atoms, *, energy_force_only):
+            return (
+                torch.zeros(batch, dtype=torch.float64, device=self.device),
+                torch.zeros((batch, atoms, 3), dtype=torch.float64, device=self.device),
+            )
+
+    obj = BatchNVE.__new__(BatchNVE)
+    obj.symbols, obj.backend, obj.heat, obj.graph = ("H", "O"), "dpa4c", False, True
+    obj.model, obj._resident_stream, obj._graph_pool_owners = ZeroModel(), None, {}
+    cells = np.eye(3)[None] * 20
+    v = np.array([[[0.01, 0.02, 0.0], [-0.01, 0.0, 0.01]]])
+    owners, pools = [], []
+    for offset in (0.0, 0.5):
+        q = np.array([[[1.0 + offset, 1.0, 1.0], [4.0, 4.0, 4.0]]])
+        result = obj.run(q, v, [1.0, 16.0], cells, 0.5, 3)
+        np.testing.assert_allclose(result["positions"], q + 1.5 * v)
+        np.testing.assert_allclose(result["velocities"], v)
+        owners.append(obj._graph_pool_owners[False])
+        pools.append(owners[-1].pool())
+    assert owners[0] is not owners[1]
+    assert pools[0] == pools[1]
 
 
 class Harmonic:
