@@ -36,7 +36,8 @@ PyTorch/CUDA environment. `pbc="false"` avoids i-PI position folding; the
 periodic cell is still supplied to the model.
 
 The optional Triton neighbor path was tested with PyTorch 2.11, Triton 3.6
-and CUDA 12.6. It applies on CUDA when `canonical_requires_source_csr=false`,
+and CUDA 12.6. It applies on CUDA when `canonical_requires_source_csr=false`
+or the heat-current evaluator builds the reverse index described below,
 each frame has 1024–4096 atoms, and every cell is positive diagonal with each
 side strictly greater than `2 * (rcut + skin)`. Each bead retains its own
 coordinates and neighbors. Physical distance and cutoff tests use FP64, and
@@ -93,6 +94,69 @@ set `initialize nbeads` to the desired bead count and choose a positive
 incomplete batch when results are needed; it does not pad the batch. The
 ensemble, thermostat, time step and observables must still be appropriate to
 the intended NVE, NVT, PIMD or RPMD calculation.
+
+## NVE heat current and RPMD centroid sampling
+
+Use [deepmd_emd.py](../../../tools/py/deepmd_emd.py) from the same environment
+as the in-process CUDA DPA4C driver. The short-range PT2 package must export
+`atom_energy` and `atom_virial` with `do_atomic_virial=true`. Use one unweighted
+full-system force, ordinary NVE, fixed cell, one integration level, and
+`<simulation threading="false" floatformat="%25.16e">`. The extra digits
+preserve the precision of coordinates and momenta across XML restarts.
+Start from equilibrated states. Disable unneeded XML outputs, e.g.
+`<output prefix="sample"></output>`. Normal i-PI outputs and RESTART remain
+active independently of heat-current sampling.
+
+```sh
+python /path/to/i-pi/tools/py/deepmd_emd.py classical.xml --mode nve --stride 1 --max-lag 1000 --output classical.npz
+python /path/to/i-pi/tools/py/deepmd_emd.py rpmd.xml --mode centroid --stride 5 --max-lag 1000 --output centroid.npz
+```
+
+* For `nve`, supply one or more independent single-bead `<system>` elements
+  with distinct prefixes and initial states. Match atom order, masses, cell,
+  time step, temperature setting and center-of-mass constraint across systems.
+  The driver batches the systems into one force call per step. It retains
+  atomic energies and all nine atomic virial components on the GPU until
+  the final momentum update. The GPU then reduces the currents in FP64.
+* For `centroid`, supply one multi-bead NVE system with RPMD normal modes.
+  Set `batch_size` for the bead forces as above. All beads still propagate.
+  A separate evaluator uses one centroid configuration and its centroid
+  velocity per sample. Its forces never enter the integrator. This is the
+  [centroid approximation](https://arxiv.org/pdf/2305.15713#page=19).
+  Explicit virtual sites and their force redistribution are unsupported.
+
+For the directed edge from source j to center i, let x be the periodic
+image of R_j minus R_i, and g the derivative of U_i with respect to x.
+The raw DeePMD atomic virial W_j is the sum of −g ⊗ x over centers.
+The extensive current in eV Å/fs is the sum of (K_i + U_i) v_i
+and the sum of v_jᵀ W_j. The calculation uses i-PI masses, full-step
+velocities and the original atomic virials before any cell convention
+conversion. The neighbor builder sorts candidate edges by source at rebuild
+time. Sampled steps compact the active edges in that same order. Only six
+extra doubles per system return to the host for the two current vectors.
+The ordinary dynamics still exchanges positions and forces.
+
+Samples follow completed step numbers divisible by `stride`, excluding
+the initial state. `--max-lag` is inclusive, in samples, and must be less
+than the number collected in this run. Use a fresh output filename on
+restart. The file contains the current segment only. For B trajectories,
+S samples and L lags including zero, the NumPy archive contains
+
+| Keys | Shape or meaning |
+| --- | --- |
+| `steps`, `dt_fs`, `stride`, `lag_fs` | Completed steps, MD time step, sample stride and lag times |
+| `convective`, `potential`, `total` | [B,S,3] in eV Å/fs |
+| `temperature_K`, `volume_A3` | [B] sampled mean kinetic temperature for NVE or target temperature for centroids, and fixed volume |
+| `acf`, `kappa` | [B,L,3,3] in (eV Å/fs)² and W/(m K) |
+| `acf_mean`, `acf_sem`, `kappa_mean`, `kappa_sem` | [L,3,3] equal-trajectory means and standard errors, NaN errors for one trajectory |
+
+The default correlates total current. `--potential-only` selects the virial
+term for analysis. `--subtract-mean` centers each component per trajectory.
+Both leave the raw vectors unchanged. The zero-padded FFT computes
+C_ab(k) = mean_t J_a(t) J_b(t+k) with S−k origins for each trajectory.
+Trapezoidal integration uses the sample interval and each trajectory's
+1/(k_B T² V) before averaging. The resulting running integrals require
+separate convergence and uncertainty checks.
 
 ## Native `dp_ipi` socket driver
 

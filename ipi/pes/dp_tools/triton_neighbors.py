@@ -90,7 +90,16 @@ def _active(
 
 
 @triton.jit(do_not_specialize=["WIDTH"])
-def _compact(TEMP_SRC, TEMP_VEC, ROWS, SRC, VEC, WIDTH, BLOCK: tl.constexpr):
+def _compact(
+    TEMP_SRC,
+    TEMP_VEC,
+    ROWS,
+    SRC,
+    VEC,
+    WIDTH,
+    BLOCK: tl.constexpr,
+    EDGE_MAP=None,
+):
     row = tl.program_id(0)
     k = tl.arange(0, BLOCK)
     local = row * WIDTH + k
@@ -98,6 +107,8 @@ def _compact(TEMP_SRC, TEMP_VEC, ROWS, SRC, VEC, WIDTH, BLOCK: tl.constexpr):
     valid = (k < WIDTH) & (source >= 0)
     rank = tl.cumsum(valid.to(tl.int32), 0) - 1
     dst = tl.load(ROWS + row) + rank
+    if EDGE_MAP is not None:
+        tl.store(EDGE_MAP + local, tl.where(valid, dst, -1), k < WIDTH)
     dx = tl.load(TEMP_VEC + local * 3 + 0, valid, other=0)
     dy = tl.load(TEMP_VEC + local * 3 + 1, valid, other=0)
     dz = tl.load(TEMP_VEC + local * 3 + 2, valid, other=0)
@@ -113,6 +124,25 @@ def _compact(TEMP_SRC, TEMP_VEC, ROWS, SRC, VEC, WIDTH, BLOCK: tl.constexpr):
     tl.store(VEC + local * 3 + 2, 0, tail)
 
 
+@triton.jit
+def _reverse(
+    ORDER, ENDS, EDGE_MAP, COUNTS, ROWS, RESULT, BLOCK: tl.constexpr, FILL: tl.constexpr
+):
+    source = tl.program_id(0)
+    k = tl.arange(0, BLOCK)
+    start = tl.load(ENDS + source)
+    end = tl.load(ENDS + source + 1)
+    candidate = tl.load(ORDER + start + k, start + k < end, other=0)
+    edge = tl.load(EDGE_MAP + candidate, start + k < end, other=-1)
+    valid = (start + k < end) & (edge >= 0)
+    if FILL:
+        rank = tl.cumsum(valid.to(tl.int32), 0) - 1
+        position = tl.load(ROWS + source) + rank
+        tl.store(RESULT + position, edge, valid)
+    else:
+        tl.store(COUNTS + source, tl.sum(valid.to(tl.int64), 0))
+
+
 def estimate_width(n, cells, radius):
     volume = (cells[:, 0, 0] * cells[:, 1, 1] * cells[:, 2, 2]).min()
     estimate = 1.03 * n * (4.0 / 3.0) * math.pi * radius**3 / volume
@@ -120,9 +150,10 @@ def estimate_width(n, cells, radius):
 
 
 class OrthogonalNeighbors:
-    def __init__(self, coords, cells, radius, rcut, width=None):
+    def __init__(self, coords, cells, radius, rcut, width=None, *, source_csr=False):
         self.batch, self.n, _ = coords.shape
         self.rcut = rcut
+        self.source_csr = source_csr
         self.box = torch.as_tensor(
             cells[:, (0, 1, 2), (0, 1, 2)].copy(), device=coords.device
         )
@@ -150,12 +181,23 @@ class OrthogonalNeighbors:
             (rows, self.width), dtype=torch.int32, device=coords.device
         )
         self.placeholder = torch.zeros(2, dtype=torch.int64, device=coords.device)
+        if self.source_csr:
+            self.reverse_order = torch.empty(
+                rows * self.width, dtype=torch.int64, device=coords.device
+            )
+            self.reverse_rows = torch.empty(
+                rows + 1, dtype=torch.int64, device=coords.device
+            )
         maximum = self.rebuild(coords)
         if maximum > self.width:
             self.width = math.ceil(maximum / 32) * 32
             self.candidates = torch.empty(
                 (rows, self.width), dtype=torch.int32, device=coords.device
             )
+            if self.source_csr:
+                self.reverse_order = torch.empty(
+                    rows * self.width, dtype=torch.int64, device=coords.device
+                )
             self.rebuild(coords)
 
     def rebuild(self, coords):
@@ -179,9 +221,30 @@ class OrthogonalNeighbors:
             block,
             num_warps=4,
         )
-        return int(counts.max().item())
+        maximum = counts.max()
+        if self.source_csr:
+            encoded = self.candidates
+            bead = (
+                torch.arange(rows, dtype=torch.int32, device=coords.device)[:, None]
+                // self.n
+            )
+            keys = torch.where(
+                encoded >= 0, bead * self.n + (encoded & 4095), rows
+            ).reshape(-1)
+            sorted_keys, order = torch.sort(keys, stable=True)
+            self.reverse_order.copy_(order)
+            self.reverse_rows.copy_(
+                torch.searchsorted(
+                    sorted_keys,
+                    torch.arange(rows + 1, dtype=torch.int32, device=coords.device),
+                )
+            )
+            maximum = torch.maximum(
+                maximum, (self.reverse_rows[1:] - self.reverse_rows[:-1]).max()
+            )
+        return int(maximum.item())
 
-    def __call__(self, x):
+    def __call__(self, x, sample_source=False):
         rows_count = self.batch * self.n
         # Each atom moved less than half the skin since rebuilding. Any edge
         # inside the cutoff therefore retains its cached periodic image.
@@ -212,6 +275,11 @@ class OrthogonalNeighbors:
         capacity = rows_count * self.width
         source = torch.empty(capacity, dtype=torch.uint32, device=x.device)
         vectors = torch.empty((capacity, 3), dtype=torch.float32, device=x.device)
+        edge_map = (
+            torch.empty(capacity, dtype=torch.int64, device=x.device)
+            if sample_source
+            else None
+        )
         _compact[(rows_count,)](
             temp_source,
             temp_vectors,
@@ -220,6 +288,34 @@ class OrthogonalNeighbors:
             vectors,
             self.width,
             block,
+            edge_map,
             num_warps=2,
         )
+        if sample_source:
+            source_counts = torch.empty(rows_count, dtype=torch.int64, device=x.device)
+            _reverse[(rows_count,)](
+                self.reverse_order,
+                self.reverse_rows,
+                edge_map,
+                source_counts,
+                rows,
+                edge_map,
+                block,
+                False,
+                num_warps=4,
+            )
+            source_rows = torch.cat((self.placeholder[:1], source_counts.cumsum(0)))
+            source_order = torch.zeros(capacity, dtype=torch.int64, device=x.device)
+            _reverse[(rows_count,)](
+                self.reverse_order,
+                self.reverse_rows,
+                edge_map,
+                source_counts,
+                source_rows,
+                source_order,
+                block,
+                True,
+                num_warps=4,
+            )
+            return source, vectors, rows, source_rows, source_order
         return source, vectors, rows, self.placeholder, self.placeholder

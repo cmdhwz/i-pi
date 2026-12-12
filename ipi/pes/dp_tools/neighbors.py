@@ -8,13 +8,16 @@ from scipy.spatial import cKDTree
 
 
 class Neighbors:
-    def __init__(self, rcut, device, *, source_csr=True):
+    def __init__(self, rcut, device, *, source_csr=True, heat_current=False):
         self.rcut = float(rcut)
         if self.rcut <= 0:
             raise ValueError("rcut must be positive")
         self.skin = 0.2 * self.rcut
         self.device = torch.device(device)
-        self.source_csr = source_csr
+        self.model_source_csr = source_csr
+        self.heat_current = heat_current
+        self.sample_heat = heat_current
+        self.source_csr = source_csr or heat_current
         self._coords = None
         self._graph = None
         self._graph_input = None
@@ -182,7 +185,7 @@ class Neighbors:
             lengths = cells[:, (0, 1, 2), (0, 1, 2)]
             fast = (
                 self.device.type == "cuda"
-                and not self.source_csr
+                and (not self.source_csr or self.heat_current)
                 and 1024 <= coords.shape[1] <= 4096
                 and np.array_equal(cells, diagonal)
                 and np.all(lengths > 2 * self.rcut)
@@ -211,7 +214,12 @@ class Neighbors:
                     previous = None
             if previous is None:
                 self._orthogonal = OrthogonalNeighbors(
-                    self._rebuild_x, cells, radius, self.rcut, width
+                    self._rebuild_x,
+                    cells,
+                    radius,
+                    self.rcut,
+                    width,
+                    source_csr=self.heat_current,
                 )
             self._coords = coords.copy()
             self._cells = cells.copy()
@@ -231,7 +239,7 @@ class Neighbors:
 
     def device_graph(self, x):
         if self._orthogonal is not None:
-            return self._orthogonal(x)
+            return self._orthogonal(x, self.model_source_csr or self.sample_heat)
         vec = x[self._src] + self._offset - x[self._dst]
         rr = (vec * vec).sum(dim=1)
         valid = (rr > 1e-10) & (rr < self.rcut**2)
@@ -250,7 +258,7 @@ class Neighbors:
         source = torch.where(live, source, 0).to(torch.uint32)
         vectors = torch.where(live[:, None], vectors, 0)
         dest_rows = prefix[self._dest_ends]
-        if self.source_csr:
+        if self.source_csr and (self.model_source_csr or self.sample_heat):
             source_valid = valid[self._source_order]
             source_prefix = torch.cat(
                 (self._zero, source_valid.to(torch.int64).cumsum(0))
@@ -283,8 +291,8 @@ class Neighbors:
                 device=self.device,
             )
         if self._orthogonal is not None:
-            return self._orthogonal(x)
-        if self.device.type == "cuda" and len(coords) == 1:
+            return self._orthogonal(x, self.model_source_csr or self.sample_heat)
+        if self.device.type == "cuda" and len(coords) == 1 and not self.heat_current:
             return self._replay(x)
         return self.device_graph(x)
 

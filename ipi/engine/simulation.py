@@ -318,12 +318,17 @@ class Simulation:
 
         self.chk.write(store=False)
 
-    def run(self, write_outputs=True):
+    def run(self, write_outputs=True, *, step_fn=None):
         """Runs the simulation.
 
         Does all the simulation steps, and outputs data to the appropriate files
         when necessary. Also deals with starting and cleaning up the threads used
         in the communication between the driver and the PIMD code.
+
+        Args:
+            write_outputs: Whether to write the configured simulation outputs.
+            step_fn: Optional callable accepting a step index, used instead of
+                ``run_step`` to advance the simulation.
         """
 
         # the thread pool lives for the duration of one run: workers are joined
@@ -336,12 +341,12 @@ class Simulation:
                 max_workers=max(len(self.syslist), len(self.outputs))
             )
         try:
-            self._run_loop(write_outputs)
+            self._run_loop(write_outputs, step_fn=step_fn)
         finally:
             if self.threading:
                 self.executor.shutdown(wait=True)
 
-    def _run_loop(self, write_outputs=True):
+    def _run_loop(self, write_outputs=True, *, step_fn=None):
         """Implements the main loop of `run`."""
 
         # the soft exit procedures are held back while writing outputs
@@ -374,7 +379,10 @@ class Simulation:
             if softexit.triggered or self.finished:
                 break
 
-            self.run_step(self.step)
+            if step_fn is None:
+                self.run_step(self.step)
+            else:
+                step_fn(self.step)
 
             # the soft exit procedures are held back until all the outputs for
             # this step are written, and the matching state is saved
