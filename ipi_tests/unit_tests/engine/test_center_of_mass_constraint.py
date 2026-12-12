@@ -19,7 +19,7 @@ def test_center_of_mass_momentum_projection(nbeads):
     initial = np.array(beads.p, copy=True)
     masses = np.array(beads.m3, copy=True).reshape(-1, 3)
     total_mass = float(beads[0].M) * nbeads
-    vcom = np.sum(initial.reshape(-1, 3), axis=0) / total_mass
+    vcom = np.einsum("ij->j", initial.reshape(-1, 3)) / total_mass
     expected = initial - (masses * vcom).reshape(nbeads, -1)
     removed_energy = np.sum(vcom**2) * 0.5 * total_mass
     before_kinetic = sum(beads[i].kin for i in range(nbeads))
@@ -31,7 +31,7 @@ def test_center_of_mass_momentum_projection(nbeads):
     integrator.ensemble = SimpleNamespace(eens=2.0)
     integrator.pconstraints()
 
-    np.testing.assert_allclose(beads.p, expected, rtol=1e-14, atol=1e-14)
+    np.testing.assert_array_equal(beads.p, expected)
     np.testing.assert_allclose(np.sum(beads.p.reshape(-1, 3), axis=0), 0, atol=1e-12)
     np.testing.assert_allclose(integrator.ensemble.eens, 2.0 + removed_energy)
     np.testing.assert_allclose(

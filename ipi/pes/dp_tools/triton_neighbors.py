@@ -73,9 +73,12 @@ def _active(
     lx = tl.load(L + bead * 3 + 0)
     ly = tl.load(L + bead * 3 + 1)
     lz = tl.load(L + bead * 3 + 2)
-    dx += (((encoded >> 12) & 3) - 1) * lx
-    dy += (((encoded >> 14) & 3) - 1) * ly
-    dz += (((encoded >> 16) & 3) - 1) * lz
+    sx = (encoded >> 12) & 3
+    sy = (encoded >> 14) & 3
+    sz = (encoded >> 16) & 3
+    dx += tl.where(sx == 0, -lx, tl.where(sx == 2, lx, 0.0))
+    dy += tl.where(sy == 0, -ly, tl.where(sy == 2, ly, 0.0))
+    dz += tl.where(sz == 0, -lz, tl.where(sz == 2, lz, 0.0))
     rr = dx * dx + dy * dy + dz * dz
     valid = good & (rr > 1e-10) & (rr < R2)
     local = row * WIDTH + k
@@ -102,6 +105,12 @@ def _compact(TEMP_SRC, TEMP_VEC, ROWS, SRC, VEC, WIDTH, BLOCK: tl.constexpr):
     tl.store(VEC + dst * 3 + 0, dx, valid)
     tl.store(VEC + dst * 3 + 1, dy, valid)
     tl.store(VEC + dst * 3 + 2, dz, valid)
+    total = tl.load(ROWS + tl.num_programs(0))
+    tail = (k < WIDTH) & (local >= total)
+    tl.store(SRC + local, 0, tail)
+    tl.store(VEC + local * 3 + 0, 0, tail)
+    tl.store(VEC + local * 3 + 1, 0, tail)
+    tl.store(VEC + local * 3 + 2, 0, tail)
 
 
 def estimate_width(n, cells, radius):
@@ -200,9 +209,9 @@ class OrthogonalNeighbors:
             num_warps=4,
         )
         rows = torch.cat((self.placeholder[:1], counts.cumsum(0)))
-        capacity = max(2, rows_count * self.width)
-        source = torch.zeros(capacity, dtype=torch.uint32, device=x.device)
-        vectors = torch.zeros((capacity, 3), dtype=torch.float32, device=x.device)
+        capacity = rows_count * self.width
+        source = torch.empty(capacity, dtype=torch.uint32, device=x.device)
+        vectors = torch.empty((capacity, 3), dtype=torch.float32, device=x.device)
         _compact[(rows_count,)](
             temp_source,
             temp_vectors,

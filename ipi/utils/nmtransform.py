@@ -530,13 +530,15 @@ class nm_fft(
             )
 
             # wrapping these calls into functions has negligible overhead and makes profiling easier
-            def call_fft(self):
+            def call_fft(self, q=None):
+                if q is not None:
+                    self.qdummy[:] = q
                 self.pyfftw_fw()
 
             def call_ifft(self):
                 self.pyfftw_bw()
 
-            self.fft = lambda: call_fft(self)
+            self.fft = lambda q=None: call_fft(self, q)
             self.ifft = lambda: call_ifft(self)
         except ImportError:  # Uses standard numpy fft library if nothing better
             # is available
@@ -559,13 +561,16 @@ class nm_fft(
                 dtype="complex64" if self.single_precision else "complex128",
             )
 
-            def dummy_fft(self):
-                self.qnmdummy = np.fft.rfft(self.qdummy, axis=0)
+            def dummy_fft(self, q=None):
+                data = (
+                    self.qdummy if q is None else np.asarray(q, dtype=self.qdummy.dtype)
+                )
+                self.qnmdummy = np.fft.rfft(data, axis=0)
 
             def dummy_ifft(self):
                 self.qdummy = np.fft.irfft(self.qnmdummy, n=self.nbeads, axis=0)
 
-            self.fft = lambda: dummy_fft(self)
+            self.fft = lambda q=None: dummy_fft(self, q)
             self.ifft = lambda: dummy_ifft(self)
 
     def b2nm(self, q):
@@ -578,15 +583,14 @@ class nm_fft(
 
         if self.nbeads == 1:
             return q
-        self.qdummy[:] = q
-        self.fft()
+        self.fft(q)
         if self.nbeads == 2:
             return self.qnmdummy.real / np.sqrt(self.nbeads)
 
         nmodes = self.nbeads // 2
 
         self.qnmdummy /= np.sqrt(self.nbeads)
-        qnm = np.zeros(q.shape)
+        qnm = np.empty(q.shape)
         qnm[0, :] = self.qnmdummy[0, :].real
 
         if self.nbeads % 2 == 0:
@@ -636,12 +640,12 @@ class nm_fft(
         qnm_complex = self.qnmdummy
         qnm_complex[0, :] = qnm[0, :]
         if not odd:
-            qnm_complex[1:-1, :].real = qnm[1:nmodes, :] * isqrt2
-            qnm_complex[1:-1, :].imag = qnm[nbeads:nmodes:-1, :] * isqrt2
+            np.multiply(qnm[1:nmodes, :], isqrt2, out=qnm_complex[1:-1, :].real)
+            np.multiply(qnm[nbeads:nmodes:-1, :], isqrt2, out=qnm_complex[1:-1, :].imag)
             qnm_complex[nmodes, :] = qnm[nmodes, :]
         else:
-            qnm_complex[1:, :].real = qnm[1 : nmodes + 1, :] * isqrt2
-            qnm_complex[1:, :].imag = qnm[nbeads:nmodes:-1, :] * isqrt2
+            np.multiply(qnm[1 : nmodes + 1, :], isqrt2, out=qnm_complex[1:, :].real)
+            np.multiply(qnm[nbeads:nmodes:-1, :], isqrt2, out=qnm_complex[1:, :].imag)
 
         self.ifft()
         q = self.qdummy * np.sqrt(nbeads)

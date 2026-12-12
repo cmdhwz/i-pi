@@ -382,12 +382,12 @@ class DummyIntegrator:
         if self.fixcom:
             nb = beads.nbeads
             p = dstrip(beads.p)
-            m3 = dstrip(beads.m3).reshape((-1, 3))
+            m3 = dstrip(beads.m3)[0].reshape((-1, 3))
             M = beads[0].M
             Mnb = M * nb
 
             vcom = np.einsum("ij->j", p.reshape(-1, 3)) / Mnb
-            beads.p -= (m3 * vcom).reshape(nb, -1)
+            beads.p -= (m3 * vcom).reshape(1, -1)
 
             self.ensemble.eens += np.sum(vcom**2) * 0.5 * Mnb  # COM kinetic energy.
 

@@ -191,6 +191,27 @@ def test_triton_empty_neighbors():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_triton_padding_after_edges_disappear():
+    pytest.importorskip("triton")
+    coords = np.zeros((2, 1024, 3))
+    coords[:, :, 0] = np.arange(1024) * 10
+    coords[:, 1, 0] = 0.99
+    cells = np.repeat((np.eye(3) * 20000)[None], 2, axis=0)
+    neighbors = Neighbors(1.0, "cuda", source_csr=False)
+    first = neighbors(coords, cells)
+    owner = neighbors._orthogonal
+    assert int(first[2][-1]) == 4
+    coords[0, 1, 0] = 1.01
+    source, vectors, rows, _, _ = neighbors(coords, cells)
+    assert neighbors._orthogonal is owner
+    assert int(rows[-1]) == 2
+    assert int(rows[1024]) == 0
+    np.testing.assert_array_equal(source[:2].cpu().numpy(), [1025, 1024])
+    assert torch.all(source[2:].to(torch.int64) == 0)
+    assert torch.all(vectors[2:] == 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_triton_reuse_overflow_and_crossing():
     pytest.importorskip("triton")
     coords = np.zeros((1, 1024, 3))

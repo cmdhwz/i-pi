@@ -496,7 +496,7 @@ class ForceComponent:
            array for replica i of the system.
         """
 
-        newf = np.zeros((self.nbeads, 3 * self.natoms), float)
+        newf = np.empty((self.nbeads, 3 * self.natoms), float)
         self.queue()
         for b in range(self.nbeads):
             newf[b] = dstrip(self._forces[b].f)
@@ -663,6 +663,26 @@ class MTSForces:
 
         level = self.level
         self.queue_mts()
+
+        if len(self.mforces) == 1 and len(self.mrpc) == 1:
+            component = self.mforces[0]
+            mts_weights = component.mts_weights
+            rpc = self.mrpc[0]
+            if (
+                len(mts_weights) > level
+                and mts_weights[level] == 1
+                and component.weight == 1
+                and type(rpc) is nm_rescale
+                and rpc.noop
+            ):
+                force = dstrip(component.f)
+                if (
+                    isinstance(force, np.ndarray)
+                    and force.dtype == np.float64
+                    and force.shape == (self.nbeads, 3 * self.natoms)
+                ):
+                    # Keep the original sum's signed zeros and independent storage.
+                    return np.add(0.0, force)
 
         fk = np.zeros((self.nbeads, 3 * self.natoms))
 

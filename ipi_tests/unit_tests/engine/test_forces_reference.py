@@ -17,7 +17,8 @@ import ipi.engine.forces as force_module
 from ipi.engine.beads import Beads
 from ipi.engine.cell import Cell
 from ipi.engine.forcefields import FFDirect, FFEval
-from ipi.engine.forces import Forces, ForceComponent, ScaledForceComponent
+from ipi.engine.forces import Forces, ForceComponent, MTSForces, ScaledForceComponent
+from ipi.utils.nmtransform import nm_rescale
 from ipi_tests.unit_tests.engine.inputs import PrescribedPolynomial, harmonic_input
 from ipi_tests.unit_tests.engine.mathematical_references import (
     polynomial,
@@ -79,6 +80,46 @@ def combined_case(s, r, contracted=True):
 
 def expand(matrix, values):
     return np.tensordot(matrix, values, axes=1)
+
+
+def test_single_mts_force_fast_path_and_fallback():
+    calls = []
+    force = np.array([[-0.0, 2.0, -3.0], [4.0, 5.0, 6.0]])
+    component = SimpleNamespace(weight=1.0, mts_weights=[1.0], f=force)
+    mts = MTSForces.__new__(MTSForces)
+    mts.nbeads, mts.natoms, mts.level = 2, 1, 0
+    mts.mforces, mts.mrpc = [component], [nm_rescale(2, 2)]
+    mts.queue_mts = lambda: calls.append("queue")
+
+    result = mts.get_forces_mts()
+    np.testing.assert_array_equal(result, force)
+    assert not np.signbit(result[0, 0])
+    assert not np.shares_memory(result, force)
+    force[0, 1] = 9.0
+    assert result[0, 1] == 2.0
+
+    component.weight = 0.5
+    np.testing.assert_array_equal(mts.get_forces_mts(), 0.5 * force)
+    component.weight = 1.0
+    component.mts_weights = [0.25]
+    np.testing.assert_array_equal(mts.get_forces_mts(), 0.25 * force)
+    assert calls == ["queue", "queue", "queue"]
+
+
+def test_force_gather_returns_independent_complete_array():
+    calls = []
+    rows = [np.arange(3.0), np.arange(3.0) + 3]
+    component = SimpleNamespace(
+        nbeads=2,
+        natoms=1,
+        _forces=[SimpleNamespace(f=row) for row in rows],
+        queue=lambda: calls.append("queue"),
+    )
+    result = ForceComponent.f_gather(component)
+    np.testing.assert_array_equal(result, np.stack(rows))
+    rows[0][0] = 99
+    assert result[0, 0] == 0
+    assert calls == ["queue"]
 
 
 @pytest.mark.parametrize("contracted", [False, True])
