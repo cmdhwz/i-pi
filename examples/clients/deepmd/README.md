@@ -38,11 +38,26 @@ periodic cell is still supplied to the model.
 The optional Triton neighbor path was tested with PyTorch 2.11, Triton 3.6
 and CUDA 12.6. It applies on CUDA when `canonical_requires_source_csr=false`,
 each frame has 1024–4096 atoms, and every cell is positive diagonal with each
-side strictly greater than `2 * (rcut + 0.2 * rcut)`. Each bead retains its
-own coordinates and neighbors. Neighbor selection uses FP64 and edge vectors
-are FP32. The neighbor table is rebuilt on the first call, when the batch shape
-or any cell changes, or when any atom moves by at least half the skin
-(`0.1 * rcut`) from the last build.
+side strictly greater than `2 * (rcut + skin)`. Each bead retains its own
+coordinates and neighbors. Physical distance and cutoff tests use FP64, and
+edge vectors are FP32. The skin is normally `0.2 * rcut`. A density-based
+capacity estimate selects `0.05 * rcut` when the normal estimate exceeds 256
+neighbors per atom, the smaller estimate fits within 256, and the cell satisfies
+the smaller skin's size condition. The table is rebuilt on the first call,
+when the batch shape or cell changes, or when any atom moves at least half the
+skin from the last build. A capacity overflow creates a larger table. With
+`radius = rcut + skin`, the coarse search uses FP32 when all box sides
+satisfy `2 * radius * (1 + 2**-12) < side <= 128 * radius` and the squared
+search radii fit the normal FP32 range. It folds coordinates in FP64 before
+conversion and expands the search radius to cover roundoff. Other cells use
+FP64 for the coarse search as well.
+
+For a fixed batch, a PyTorch AOTInductor package loader that supports
+`run_single_threaded` also enables CUDA Graph replay of the neighbor and model
+evaluation on the Triton path. Rebuilds reuse the captured graph while the
+table fits in the same buffers. Replacing the table or changing the batch
+shape or cell triggers a new capture. Returned results are independent of the
+replay buffers.
 
 When Triton is unavailable or these conditions do not hold, the general
 neighbor path supports multiple periodic images and may construct the table on

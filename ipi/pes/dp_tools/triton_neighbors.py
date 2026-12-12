@@ -1,14 +1,10 @@
 """Optional orthorhombic, minimum-image neighbor kernels."""
 
+import math
+
 import torch
 import triton
 import triton.language as tl
-
-
-@triton.jit
-def _minimum_image(delta, length):
-    delta = tl.where(delta >= 0.5 * length, delta - length, delta)
-    return tl.where(delta < -0.5 * length, delta + length, delta)
 
 
 @triton.jit(do_not_specialize=["WIDTH"])
@@ -21,7 +17,6 @@ def _build(
     R2: tl.constexpr,
     WIDTH,
     BLOCK: tl.constexpr,
-    FILL: tl.constexpr,
 ):
     row = tl.program_id(0)
     bead = row // N
@@ -36,15 +31,18 @@ def _build(
     lx = tl.load(L + bead * 3 + 0)
     ly = tl.load(L + bead * 3 + 1)
     lz = tl.load(L + bead * 3 + 2)
-    dx = _minimum_image(dx, lx)
-    dy = _minimum_image(dy, ly)
-    dz = _minimum_image(dz, lz)
+    sx = tl.where(dx >= 0.5 * lx, -1, tl.where(dx < -0.5 * lx, 1, 0))
+    sy = tl.where(dy >= 0.5 * ly, -1, tl.where(dy < -0.5 * ly, 1, 0))
+    sz = tl.where(dz >= 0.5 * lz, -1, tl.where(dz < -0.5 * lz, 1, 0))
+    dx += sx * lx
+    dy += sy * ly
+    dz += sz * lz
     valid = (j < N) & (j != atom) & (dx * dx + dy * dy + dz * dz <= R2)
-    if FILL:
-        rank = tl.cumsum(valid.to(tl.int32), 0) - 1
-        tl.store(CAND + row * WIDTH + rank, j, valid)
-    else:
-        tl.store(COUNTS + row, tl.sum(valid.to(tl.int32), 0))
+    rank = tl.cumsum(valid.to(tl.int32), 0) - 1
+    # Low 12 bits hold the atom; three 2-bit fields encode image shifts -1..1.
+    encoded = j | ((sx + 1) << 12) | ((sy + 1) << 14) | ((sz + 1) << 16)
+    tl.store(CAND + row * WIDTH + rank, encoded, valid & (rank < WIDTH))
+    tl.store(COUNTS + row, tl.sum(valid.to(tl.int32), 0))
 
 
 @triton.jit(do_not_specialize=["WIDTH"])
@@ -63,8 +61,9 @@ def _active(
     row = tl.program_id(0)
     bead = row // N
     k = tl.arange(0, BLOCK)
-    j = tl.load(CAND + row * WIDTH + k, k < WIDTH, other=-1)
-    good = (k < WIDTH) & (j >= 0)
+    encoded = tl.load(CAND + row * WIDTH + k, k < WIDTH, other=-1)
+    good = (k < WIDTH) & (encoded >= 0)
+    j = encoded & 4095
     x = tl.load(X + row * 3 + 0)
     y = tl.load(X + row * 3 + 1)
     z = tl.load(X + row * 3 + 2)
@@ -74,9 +73,9 @@ def _active(
     lx = tl.load(L + bead * 3 + 0)
     ly = tl.load(L + bead * 3 + 1)
     lz = tl.load(L + bead * 3 + 2)
-    dx = _minimum_image(dx, lx)
-    dy = _minimum_image(dy, ly)
-    dz = _minimum_image(dz, lz)
+    dx += (((encoded >> 12) & 3) - 1) * lx
+    dy += (((encoded >> 14) & 3) - 1) * ly
+    dz += (((encoded >> 16) & 3) - 1) * lz
     rr = dx * dx + dy * dy + dz * dz
     valid = good & (rr > 1e-10) & (rr < R2)
     local = row * WIDTH + k
@@ -105,63 +104,81 @@ def _compact(TEMP_SRC, TEMP_VEC, ROWS, SRC, VEC, WIDTH, BLOCK: tl.constexpr):
     tl.store(VEC + dst * 3 + 2, dz, valid)
 
 
+def estimate_width(n, cells, radius):
+    volume = (cells[:, 0, 0] * cells[:, 1, 1] * cells[:, 2, 2]).min()
+    estimate = 1.03 * n * (4.0 / 3.0) * math.pi * radius**3 / volume
+    return max(32, min(n, math.ceil(estimate / 32) * 32))
+
+
 class OrthogonalNeighbors:
-    def __init__(self, coords, cells, radius, rcut):
+    def __init__(self, coords, cells, radius, rcut, width=None):
         self.batch, self.n, _ = coords.shape
         self.rcut = rcut
         self.box = torch.as_tensor(
             cells[:, (0, 1, 2), (0, 1, 2)].copy(), device=coords.device
         )
-        x = self._wrap(coords)
+        lengths = cells[:, (0, 1, 2), (0, 1, 2)]
+        expanded = radius * (1 + 2**-12)
+        # At L <= 128r, 16 FP32 epsilons of L bound the accumulated
+        # conversion, subtraction, image-shift and norm rounding by 2^-12 r.
+        # The expanded radius therefore conservatively includes boundary edges.
+        limits = torch.finfo(torch.float32)
+        self._wide = (
+            math.isfinite(expanded * expanded)
+            and limits.tiny <= radius * radius
+            and expanded * expanded <= limits.max
+            and (lengths <= 128 * radius).all()
+            and (lengths > 2 * expanded).all()
+        )
+        self._build_box = self.box.to(torch.float32) if self._wide else self.box
+        self._build_r2 = expanded * expanded if self._wide else radius * radius
+        rows = self.batch * self.n
+        self.translation = torch.empty_like(coords)
+        self.width = (
+            width if width is not None else estimate_width(self.n, cells, radius)
+        )
+        self.candidates = torch.empty(
+            (rows, self.width), dtype=torch.int32, device=coords.device
+        )
+        self.placeholder = torch.zeros(2, dtype=torch.int64, device=coords.device)
+        maximum = self.rebuild(coords)
+        if maximum > self.width:
+            self.width = math.ceil(maximum / 32) * 32
+            self.candidates = torch.empty(
+                (rows, self.width), dtype=torch.int32, device=coords.device
+            )
+            self.rebuild(coords)
+
+    def rebuild(self, coords):
+        box = self.box[:, None, :]
+        self.translation.copy_(torch.floor(coords / box) * box)
+        x = (coords - self.translation).reshape(-1, 3)
+        if self._wide:
+            x = x.to(torch.float32)
         rows = self.batch * self.n
         counts = torch.empty(rows, dtype=torch.int32, device=coords.device)
         block = triton.next_power_of_2(self.n)
+        self.candidates.fill_(-1)
         _build[(rows,)](
             x,
-            self.box,
+            self._build_box,
             counts,
-            counts,
+            self.candidates,
             self.n,
-            radius * radius,
-            0,
+            self._build_r2,
+            self.width,
             block,
-            False,
-            num_warps=8,
+            num_warps=4,
         )
-        self.width = int(counts.max().item())
-        self.candidates = torch.full(
-            (rows, self.width), -1, dtype=torch.int32, device=coords.device
-        )
-        if self.width:
-            _build[(rows,)](
-                x,
-                self.box,
-                counts,
-                self.candidates,
-                self.n,
-                radius * radius,
-                self.width,
-                block,
-                True,
-                num_warps=8,
-            )
-        self.placeholder = torch.zeros(2, dtype=torch.int64, device=coords.device)
-
-    def _wrap(self, coords):
-        coords = coords.reshape(self.batch, self.n, 3)
-        box = self.box[:, None, :]
-        return (coords - torch.floor(coords / box) * box).reshape(-1, 3)
+        return int(counts.max().item())
 
     def __call__(self, x):
         rows_count = self.batch * self.n
-        if self.width == 0:
-            rows = torch.zeros(rows_count + 1, dtype=torch.int64, device=x.device)
-            source = torch.zeros(2, dtype=torch.uint32, device=x.device)
-            vectors = torch.zeros((2, 3), dtype=torch.float32, device=x.device)
-            return source, vectors, rows, self.placeholder, self.placeholder
-        x = self._wrap(x)
+        # Each atom moved less than half the skin since rebuilding. Any edge
+        # inside the cutoff therefore retains its cached periodic image.
+        x = (x.reshape(self.batch, self.n, 3) - self.translation).reshape(-1, 3)
         counts = torch.empty(rows_count, dtype=torch.int64, device=x.device)
-        block = triton.next_power_of_2(max(1, self.width))
+        block = triton.next_power_of_2(self.width)
         temp_source = torch.empty(
             (rows_count, self.width), dtype=torch.int32, device=x.device
         )
@@ -180,7 +197,7 @@ class OrthogonalNeighbors:
             self.width,
             self.rcut**2,
             block,
-            num_warps=2,
+            num_warps=4,
         )
         rows = torch.cat((self.placeholder[:1], counts.cumsum(0)))
         capacity = max(2, rows_count * self.width)

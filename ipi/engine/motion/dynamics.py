@@ -386,7 +386,7 @@ class DummyIntegrator:
             M = beads[0].M
             Mnb = M * nb
 
-            vcom = np.sum(p.reshape(-1, 3), axis=0) / Mnb
+            vcom = np.einsum("ij->j", p.reshape(-1, 3)) / Mnb
             beads.p -= (m3 * vcom).reshape(nb, -1)
 
             self.ensemble.eens += np.sum(vcom**2) * 0.5 * Mnb  # COM kinetic energy.

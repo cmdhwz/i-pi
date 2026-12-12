@@ -1,5 +1,6 @@
 """Batched, short-range DPA4C compact canonical inference on CUDA."""
 
+import inspect
 import json
 import zipfile
 from pathlib import Path
@@ -91,13 +92,124 @@ class DPA4C:
                 ) from exc
             if not cxx_op.ENABLE_CUSTOMIZED_OP:
                 raise RuntimeError("DeePMD operators unavailable; specify op_library")
-        self.runner = torch._inductor.aoti_load_package(str(model))
+        loader = torch._inductor.aoti_load_package
+        try:
+            graph_enabled = (
+                "run_single_threaded" in inspect.signature(loader).parameters
+            )
+        except (TypeError, ValueError):
+            graph_enabled = False
+        self.runner = (
+            loader(str(model), run_single_threaded=True)
+            if graph_enabled
+            else loader(str(model))
+        )
+        self._graph_enabled = graph_enabled
+        self._clear_graph()
         self.keys = keys
         self.source_csr = source_csr
         self.neighbors = Neighbors(
             float(metadata["rcut"]), self.device, source_csr=source_csr
         )
         self._batch = None
+
+    def _clear_graph(self):
+        self._eval_graph = None
+        self._eval_graph_owner = None
+        self._eval_graph_input = None
+        self._eval_graph_device_input = None
+        self._eval_graph_output = None
+        self._eval_graph_stream = None
+
+    def _pack(self, graph, batch, atoms):
+        source, vectors, dest_rows, source_rows, source_order = graph
+        values = self.runner(
+            self.atype,
+            self.count,
+            self.count,
+            source.view(torch.uint8).reshape(-1, 4),
+            vectors,
+            dest_rows,
+            source_rows,
+            source_order,
+        )
+        output = values if isinstance(values, dict) else dict(zip(self.keys, values))
+        energy = output.get("energy")
+        if energy is None or energy.numel() != batch:
+            energy = (
+                output["atom_energy"].reshape(batch, atoms).to(torch.float64).sum(dim=1)
+            )
+        else:
+            energy = energy.reshape(batch).to(torch.float64)
+        force = output["force"].reshape(batch, atoms, 3).to(torch.float64)
+        virial = output.get("virial")
+        if virial is None or virial.numel() != batch * 9:
+            if not self.source_csr:
+                raise ValueError("Model did not return a total virial per frame")
+            virial = (
+                output["atom_virial"]
+                .reshape(batch, atoms, 9)
+                .to(torch.float64)
+                .sum(dim=1)
+            )
+        else:
+            virial = virial.reshape(batch, 9).to(torch.float64)
+        return torch.cat((energy[:, None], force.reshape(batch, -1), virial), dim=1)
+
+    def _eval_replay(self, coords, atoms):
+        batch = len(coords)
+        owner = self.neighbors._orthogonal
+        self.neighbors._rebuild_x = None
+        current = torch.cuda.current_stream(self.device)
+        if self._eval_graph_owner is not owner:
+            self._clear_graph()
+            stream = torch.cuda.Stream(device=self.device)
+            stream.wait_stream(current)
+            host_input = torch.empty(
+                (batch * atoms, 3), dtype=torch.float64, pin_memory=True
+            )
+            host_output = torch.empty(
+                (batch, atoms * 3 + 10), dtype=torch.float64, pin_memory=True
+            )
+            host_input.numpy()[:] = coords.reshape(-1, 3)
+            with (
+                torch.cuda.device(self.device),
+                torch.cuda.stream(stream),
+                torch.inference_mode(),
+            ):
+                device_input = torch.empty(
+                    (batch * atoms, 3), dtype=torch.float64, device=self.device
+                )
+
+                def evaluate():
+                    device_input.copy_(host_input, non_blocking=True)
+                    packed = self._pack(
+                        self.neighbors.device_graph(device_input), batch, atoms
+                    )
+                    host_output.copy_(packed, non_blocking=True)
+
+                evaluate()
+                stream.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                graph.capture_begin(capture_error_mode="thread_local")
+                try:
+                    evaluate()
+                finally:
+                    graph.capture_end()
+            self._eval_graph = graph
+            self._eval_graph_owner = owner
+            self._eval_graph_input = host_input
+            self._eval_graph_device_input = device_input
+            self._eval_graph_output = host_output
+            self._eval_graph_stream = stream
+        else:
+            stream = self._eval_graph_stream
+            stream.wait_stream(current)
+            self._eval_graph_input.numpy()[:] = coords.reshape(-1, 3)
+        with torch.cuda.device(self.device), torch.cuda.stream(stream):
+            self._eval_graph.replay()
+        stream.synchronize()
+        return self._eval_graph_output.numpy().copy()
 
     def eval(self, coords, cells):
         coords = np.asarray(coords, dtype=np.float64)
@@ -108,6 +220,7 @@ class DPA4C:
         if batch == 0 or cells.shape != (batch, 3, 3):
             raise ValueError("cells must have shape [frames, 3, 3]")
         if self._batch != batch:
+            self._clear_graph()
             self.atype = torch.tensor(
                 self.types * batch, dtype=torch.int64, device=self.device
             )
@@ -115,51 +228,14 @@ class DPA4C:
                 (batch,), atoms, dtype=torch.int64, device=self.device
             )
             self._batch = batch
-        source, vectors, dest_rows, source_rows, source_order = self.neighbors(
-            coords, cells
-        )
-        with torch.inference_mode():
-            values = self.runner(
-                self.atype,
-                self.count,
-                self.count,
-                source.view(torch.uint8).reshape(-1, 4),
-                vectors,
-                dest_rows,
-                source_rows,
-                source_order,
-            )
-            output = (
-                values if isinstance(values, dict) else dict(zip(self.keys, values))
-            )
-            energy = output.get("energy")
-            if energy is None or energy.numel() != batch:
-                energy = (
-                    output["atom_energy"]
-                    .reshape(batch, atoms)
-                    .to(torch.float64)
-                    .sum(dim=1)
-                )
-            else:
-                energy = energy.reshape(batch).to(torch.float64)
-            force = output["force"].reshape(batch, atoms, 3).to(torch.float64)
-            virial = output.get("virial")
-            if virial is None or virial.numel() != batch * 9:
-                if not self.source_csr:
-                    raise ValueError("Model did not return a total virial per frame")
-                virial = (
-                    output["atom_virial"]
-                    .reshape(batch, atoms, 9)
-                    .to(torch.float64)
-                    .sum(dim=1)
-                )
-            else:
-                virial = virial.reshape(batch, 9).to(torch.float64)
-            packed = (
-                torch.cat((energy[:, None], force.reshape(batch, -1), virial), dim=1)
-                .cpu()
-                .numpy()
-            )
+        self.neighbors.prepare(coords, cells)
+        if self._graph_enabled and self.neighbors._orthogonal is not None:
+            packed = self._eval_replay(coords, atoms)
+        else:
+            self._clear_graph()
+            graph = self.neighbors.evaluate_prepared(coords)
+            with torch.inference_mode():
+                packed = self._pack(graph, batch, atoms).cpu().numpy()
         return (
             packed[:, 0],
             packed[:, 1 : 1 + 3 * atoms].reshape(batch, atoms, 3),

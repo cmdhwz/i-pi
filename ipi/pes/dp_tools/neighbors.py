@@ -148,6 +148,7 @@ class Neighbors:
         self._finish_build(coords, cells)
 
     def prepare(self, coords, cells):
+        self._rebuild_x = None
         coords = np.ascontiguousarray(coords, dtype=np.float64)
         cells = np.asarray(cells, dtype=np.float64)
         if (
@@ -156,51 +157,77 @@ class Neighbors:
             or cells.shape != (coords.shape[0], 3, 3)
         ):
             raise ValueError("expected coords [B,N,3] and cells [B,3,3]")
-        rebuilt = (
-            self._coords is None
-            or self._coords.shape != coords.shape
-            or not np.array_equal(cells, self._cells)
-            or np.any(np.linalg.norm(coords - self._coords, axis=-1) >= self.skin / 2)
+        same = (
+            self._coords is not None
+            and self._coords.shape == coords.shape
+            and np.array_equal(cells, self._cells)
         )
-        if rebuilt:
-            self._graph = None
-            self._graph_input = None
-            self._graph_output = None
-            self._graph_stream = None
-            self._orthogonal = None
-            self._rebuild_x = None
+        displacement = coords - self._coords if same else None
+        if same and not np.any(
+            np.einsum("...i,...i->...", displacement, displacement)
+            >= (self.skin / 2) ** 2
+        ):
+            return False
+        self._graph = None
+        self._graph_input = None
+        self._graph_output = None
+        self._graph_stream = None
+        previous = self._orthogonal if same else None
+        fast = previous is not None
+        width = None
+        if not fast:
+            self.skin = 0.2 * self.rcut
             diagonal = np.zeros_like(cells)
             diagonal[:, (0, 1, 2), (0, 1, 2)] = cells[:, (0, 1, 2), (0, 1, 2)]
+            lengths = cells[:, (0, 1, 2), (0, 1, 2)]
             fast = (
                 self.device.type == "cuda"
                 and not self.source_csr
                 and 1024 <= coords.shape[1] <= 4096
                 and np.array_equal(cells, diagonal)
-                and np.all(cells[:, (0, 1, 2), (0, 1, 2)] > 2 * (self.rcut + self.skin))
+                and np.all(lengths > 2 * self.rcut)
             )
-            if fast:
-                try:
-                    from .triton_neighbors import OrthogonalNeighbors
-                except ImportError:
-                    fast = False
-            if fast:
-                self._rebuild_x = torch.as_tensor(coords, device=self.device)
-                self._orthogonal = OrthogonalNeighbors(
-                    self._rebuild_x, cells, self.rcut + self.skin, self.rcut
-                )
-                self._coords = coords.copy()
-                self._cells = cells.copy()
+        if fast:
+            try:
+                from .triton_neighbors import OrthogonalNeighbors, estimate_width
+            except ImportError:
+                fast = False
             else:
-                images = (
-                    self._image_shifts(coords, cells)
-                    if self.device.type == "cuda"
-                    else None
+                if previous is None:
+                    width = estimate_width(coords.shape[1], cells, 1.2 * self.rcut)
+                    if width > 256 and np.all(lengths > 2.1 * self.rcut):
+                        short = estimate_width(coords.shape[1], cells, 1.05 * self.rcut)
+                        if short <= 256:
+                            self.skin = 0.05 * self.rcut
+                            width = short
+                    fast = np.all(lengths > 2 * (self.rcut + self.skin))
+        if fast:
+            self._rebuild_x = torch.as_tensor(coords, device=self.device)
+            radius = self.rcut + self.skin
+            if previous is not None:
+                maximum = previous.rebuild(self._rebuild_x)
+                if maximum > previous.width:
+                    width = ((maximum + 31) // 32) * 32
+                    previous = None
+            if previous is None:
+                self._orthogonal = OrthogonalNeighbors(
+                    self._rebuild_x, cells, radius, self.rcut, width
                 )
-                if images is None:
-                    self._build(coords, cells)
-                else:
-                    self._build_torch(coords, cells, *images)
-        return bool(rebuilt)
+            self._coords = coords.copy()
+            self._cells = cells.copy()
+        else:
+            self._orthogonal = None
+            self.skin = 0.2 * self.rcut
+            images = (
+                self._image_shifts(coords, cells)
+                if self.device.type == "cuda"
+                else None
+            )
+            if images is None:
+                self._build(coords, cells)
+            else:
+                self._build_torch(coords, cells, *images)
+        return True
 
     def device_graph(self, x):
         if self._orthogonal is not None:
@@ -243,8 +270,11 @@ class Neighbors:
         return source, vectors, dest_rows, source_rows, source_order
 
     def __call__(self, coords, cells):
-        rebuilt = self.prepare(coords, cells)
-        if rebuilt and self._rebuild_x is not None:
+        self.prepare(coords, cells)
+        return self.evaluate_prepared(coords)
+
+    def evaluate_prepared(self, coords):
+        if self._rebuild_x is not None:
             x = self._rebuild_x.reshape(-1, 3)
             self._rebuild_x = None
         else:
@@ -252,7 +282,6 @@ class Neighbors:
                 np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3),
                 device=self.device,
             )
-            self._rebuild_x = None
         if self._orthogonal is not None:
             return self._orthogonal(x)
         if self.device.type == "cuda" and len(coords) == 1:

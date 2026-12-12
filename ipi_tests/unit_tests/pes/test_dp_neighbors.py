@@ -184,7 +184,66 @@ def test_triton_empty_neighbors():
     cells = np.array([np.eye(3) * 20000])
     neighbors = Neighbors(1.0, "cuda", source_csr=False)
     source, vectors, rows, _, _ = neighbors(coords, cells)
-    assert neighbors._orthogonal.width == 0
+    assert torch.all(neighbors._orthogonal.candidates == -1)
     assert torch.all(rows == 0)
     assert torch.all(source.to(torch.int64) == 0)
     assert torch.all(vectors == 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_triton_reuse_overflow_and_crossing():
+    pytest.importorskip("triton")
+    coords = np.zeros((1, 1024, 3))
+    coords[0, :, 0] = np.arange(1024) * 10
+    cells = np.array([np.eye(3) * 20000])
+    neighbors = Neighbors(1.0, "cuda", source_csr=False)
+    neighbors(coords, cells)
+    owner = neighbors._orthogonal
+    candidate_ptr = owner.candidates.data_ptr()
+    translation_ptr = owner.translation.data_ptr()
+    coords[0, 0, 0] = 19999.9
+    neighbors(coords, cells)
+    assert neighbors._orthogonal is owner
+    assert owner.candidates.data_ptr() == candidate_ptr
+    assert owner.translation.data_ptr() == translation_ptr
+    assert torch.all(owner.candidates == -1)
+    coords[0, 0, 0] = 0.1
+    neighbors(coords, cells)
+    assert neighbors._orthogonal is owner
+    coords[0, :, 0] = np.arange(1024) * 0.001
+    neighbors(coords, cells)
+    assert neighbors._orthogonal is not owner
+    owner = neighbors._orthogonal
+    assert owner.width >= 999
+    coords[0, :, 0] = np.arange(1024) * 10
+    _, _, rows, _, _ = neighbors(coords, cells)
+    assert neighbors._orthogonal is owner
+    assert torch.all(owner.candidates == -1)
+    assert torch.all(rows == 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("factor, wide", [(128.0, True), (128.01, False)])
+def test_triton_wide_candidate_boundaries(factor, wide):
+    pytest.importorskip("triton")
+    radius = 1.2
+    length = factor * radius
+    rng = np.random.default_rng(112)
+    coords = rng.uniform(10, length - 10, (1, 1024, 3))
+    coords[0, 0] = [0.0, 0.0, 0.0]
+    coords[0, 1] = [radius - 1e-9, 0.0, 0.0]
+    coords[0, 2] = [1.0 - 1e-9, 0.0, 0.0]
+    coords[0, 3] = [1.0 + 1e-9, 0.0, 0.0]
+    cells = np.array([np.eye(3) * length])
+    gpu = Neighbors(1.0, "cuda", source_csr=False)
+    cpu = Neighbors(1.0, "cpu", source_csr=False)
+    actual = gpu(coords, cells)
+    expected = cpu(coords, cells)
+    assert bool(gpu._orthogonal._wide) == wide
+    candidates = gpu._orthogonal.candidates[0].cpu().numpy()
+    assert 1 in (candidates[candidates >= 0] & 4095)
+    ar, er = actual[2].cpu().numpy(), expected[2].numpy()
+    np.testing.assert_array_equal(ar, er)
+    src = actual[0].cpu().numpy()
+    ref = expected[0].numpy()
+    assert src[ar[0] : ar[1]].tolist() == ref[er[0] : er[1]].tolist() == [2]
