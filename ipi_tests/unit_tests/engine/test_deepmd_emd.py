@@ -220,6 +220,41 @@ class TestEMD(unittest.TestCase):
         with self.assertRaises(ValueError):
             EMD(nvt, "nve", 1)
 
+    def test_separate_heat_model_samples_same_positions_without_changing_dynamics(self):
+        sim = self.make(lanes=2)
+        reference = self.make(lanes=2)
+        obs = EMD(sim, "nve", 2, heat_model="heat.pt2")
+        force_impl = sim.fflist["harmonic"].driver.impl
+        self.assertIsNot(obs.impl, force_impl)
+        self.assertEqual(len(obs.impl.calls), 1)  # initial consistency check
+        for i in range(3):
+            obs.step(i)
+            reference.run_step(i)
+            for actual, expected in zip(sim.syslist, reference.syslist):
+                np.testing.assert_allclose(actual.beads.q, expected.beads.q)
+                np.testing.assert_allclose(actual.beads.p, expected.beads.p)
+        self.assertEqual(obs.steps, [2])
+        self.assertEqual(len(obs.impl.calls), 2)
+        self.assertTrue(obs.impl.calls[-1][1])
+        self.assertEqual(obs.impl.heat_calls[-1][0].shape, (2, 2, 3))
+        self.assertTrue(all(not sampled for _, sampled in force_impl.calls))
+
+    def test_separate_heat_model_mismatch_rejected(self):
+        sim = self.make()
+
+        class DifferentDPA4C(FakeDPA4C):
+            def eval(self, coords, cells):
+                energy, force, virial = super().eval(coords, cells)
+                return energy, force + 1, virial
+
+        with (
+            patch.object(
+                sys.modules["ipi.pes.dp_tools.canonical"], "DPA4C", DifferentDPA4C
+            ),
+            self.assertRaisesRegex(ValueError, "Heat model energy or force"),
+        ):
+            EMD(sim, "nve", 1, heat_model="other.pt2")
+
     def test_cli_preflight_does_not_overwrite_restart(self):
         script = Path(__file__).resolve().parents[3] / "tools/py/deepmd_emd.py"
         spec = importlib.util.spec_from_file_location("deepmd_emd_test", script)

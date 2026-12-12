@@ -51,7 +51,19 @@ class DeepMD_driver(Dummy_driver):
     """
 
     def __init__(
-        self, model, template, backend="deepmd", op_library=None, *args, **kwargs
+        self,
+        model,
+        template,
+        backend="deepmd",
+        op_library=None,
+        *args,
+        devices=None,
+        microbatch=None,
+        skin=None,
+        rebuild_fraction=1.0,
+        compact="auto",
+        build="auto",
+        **kwargs,
     ):
         self.symbols = _symbols_from_xyz(template)
         self.backend = backend
@@ -66,8 +78,51 @@ class DeepMD_driver(Dummy_driver):
                 raise ValueError("XYZ species missing from DeePMD type map") from exc
         elif backend == "dpa4c":
             from .dp_tools.canonical import DPA4C
+            from .dp_tools.parallel import ParallelDPA4C, parse_microbatch
 
-            self.impl = DPA4C(model, self.symbols, op_library)
+            options = {}
+            for key, value, default in (
+                ("skin", skin, None),
+                ("rebuild_fraction", rebuild_fraction, 1.0),
+                ("compact", compact, "auto"),
+                ("build", build, "auto"),
+            ):
+                if value != default:
+                    options[key] = value
+            if isinstance(devices, str):
+                devices = re.split(r"[+|]", devices)
+            elif isinstance(devices, (int, np.integer)) and not isinstance(
+                devices, (bool, np.bool_)
+            ):
+                devices = [devices]
+            if devices is not None:
+                if (
+                    not isinstance(devices, (list, tuple))
+                    or not devices
+                    or any(
+                        isinstance(x, (bool, np.bool_))
+                        or not re.fullmatch(r"[0-9]+", str(x).strip())
+                        for x in devices
+                    )
+                ):
+                    raise ValueError(
+                        "devices must contain unique nonnegative GPU indices"
+                    )
+                devices = [int(x) for x in devices]
+            if devices and len(set(devices)) != len(devices):
+                raise ValueError("devices must contain unique nonnegative GPU indices")
+            microbatch = parse_microbatch(microbatch)
+            if devices or microbatch:
+                self.impl = ParallelDPA4C(
+                    model,
+                    self.symbols,
+                    op_library,
+                    devices=devices,
+                    microbatch=microbatch or None,
+                    **options,
+                )
+            else:
+                self.impl = DPA4C(model, self.symbols, op_library, **options)
         else:
             raise ValueError("backend must be 'deepmd' or 'dpa4c'")
         super().__init__(*args, **kwargs)

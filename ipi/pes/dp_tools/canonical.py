@@ -14,8 +14,31 @@ from ipi.utils.units import unit_to_user
 from .neighbors import Neighbors
 
 
+def _load_package(loader, model, device):
+    try:
+        parameters = inspect.signature(loader).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    options = {}
+    if "run_single_threaded" in parameters:
+        options["run_single_threaded"] = True
+    if "device_index" in parameters:
+        options["device_index"] = device.index
+    return loader(str(model), **options), "run_single_threaded" in parameters
+
+
 class DPA4C:
-    def __init__(self, model, symbols, op_library=None):
+    def __init__(
+        self,
+        model,
+        symbols,
+        op_library=None,
+        *,
+        skin=None,
+        rebuild_fraction=1.0,
+        compact="auto",
+        build="auto",
+    ):
         with zipfile.ZipFile(model) as archive:
             names = [
                 name
@@ -95,19 +118,9 @@ class DPA4C:
                 ) from exc
             if not cxx_op.ENABLE_CUSTOMIZED_OP:
                 raise RuntimeError("DeePMD operators unavailable; specify op_library")
-        loader = torch._inductor.aoti_load_package
-        try:
-            graph_enabled = (
-                "run_single_threaded" in inspect.signature(loader).parameters
-            )
-        except (TypeError, ValueError):
-            graph_enabled = False
-        self.runner = (
-            loader(str(model), run_single_threaded=True)
-            if graph_enabled
-            else loader(str(model))
+        self.runner, self._graph_enabled = _load_package(
+            torch._inductor.aoti_load_package, model, self.device
         )
-        self._graph_enabled = graph_enabled
         self._clear_graph()
         self.keys = keys
         self.source_csr = source_csr
@@ -122,8 +135,20 @@ class DPA4C:
         self._heat_data = None
         self._heat_masses = None
         self._heat_masses_device = None
+        self._neighbor_options = {}
+        for key, value, default in (
+            ("skin", skin, None),
+            ("rebuild_fraction", rebuild_fraction, 1.0),
+            ("compact", compact, "auto"),
+            ("build", build, "auto"),
+        ):
+            if value != default:
+                self._neighbor_options[key] = value
         self.neighbors = Neighbors(
-            float(metadata["rcut"]), self.device, source_csr=source_csr
+            float(metadata["rcut"]),
+            self.device,
+            source_csr=source_csr,
+            **self._neighbor_options,
         )
         self._batch = None
 
@@ -139,6 +164,7 @@ class DPA4C:
                 self.device,
                 source_csr=self.source_csr,
                 heat_current=True,
+                **getattr(self, "_neighbor_options", {}),
             )
             self._heat_enabled = True
 
@@ -203,7 +229,7 @@ class DPA4C:
         self._eval_graph_output = None
         self._eval_graph_stream = None
 
-    def _pack(self, graph, batch, atoms, *, atomic_only=False):
+    def _pack(self, graph, batch, atoms, *, atomic_only=False, energy_force_only=False):
         source, vectors, dest_rows, source_rows, source_order = graph
         values = self.runner(
             self.atype,
@@ -237,6 +263,8 @@ class DPA4C:
         else:
             energy = energy.reshape(batch).to(torch.float64)
         force = output["force"].reshape(batch, atoms, 3).to(torch.float64)
+        if energy_force_only:
+            return energy, force
         virial = output.get("virial")
         if virial is None or virial.numel() != batch * 9:
             if not self.source_csr:

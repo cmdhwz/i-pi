@@ -8,11 +8,36 @@ from scipy.spatial import cKDTree
 
 
 class Neighbors:
-    def __init__(self, rcut, device, *, source_csr=True, heat_current=False):
+    def __init__(
+        self,
+        rcut,
+        device,
+        *,
+        source_csr=True,
+        heat_current=False,
+        skin=None,
+        rebuild_fraction=1.0,
+        compact="auto",
+        build="auto",
+    ):
         self.rcut = float(rcut)
         if self.rcut <= 0:
             raise ValueError("rcut must be positive")
-        self.skin = 0.2 * self.rcut
+        skin = None if skin is None else float(skin)
+        rebuild_fraction = float(rebuild_fraction)
+        if skin is not None and (not np.isfinite(skin) or skin <= 0):
+            raise ValueError("skin must be positive and finite")
+        if not np.isfinite(rebuild_fraction) or not 0 < rebuild_fraction <= 1:
+            raise ValueError("rebuild_fraction must be in (0, 1]")
+        if compact not in ("auto", "mask", "cache"):
+            raise ValueError("compact must be auto, mask, or cache")
+        if build not in ("auto", "dense", "cell"):
+            raise ValueError("build must be auto, dense, or cell")
+        self._requested_skin = None if skin is None else float(skin)
+        self.skin = 0.2 * self.rcut if skin is None else float(skin)
+        self.rebuild_fraction = float(rebuild_fraction)
+        self.compact = compact
+        self.build = build
         self.device = torch.device(device)
         self.model_source_csr = source_csr
         self.heat_current = heat_current
@@ -167,10 +192,8 @@ class Neighbors:
         )
         displacement = coords - self._coords if same else None
         if same:
-            moved = (
-                np.einsum("...i,...i->...", displacement, displacement)
-                >= (self.skin / 2) ** 2
-            )
+            distance2 = np.einsum("...i,...i->...", displacement, displacement)
+            moved = distance2 >= (self.skin / 2) ** 2
             if len(coords) == 1:
                 if not np.any(moved):
                     return False
@@ -178,15 +201,20 @@ class Neighbors:
                 dirty = np.any(moved, axis=1)
                 if not np.any(dirty):
                     return False
-        self._graph = None
-        self._graph_input = None
-        self._graph_output = None
-        self._graph_stream = None
+                if self.rebuild_fraction < 1:
+                    dirty = np.any(
+                        distance2 >= (self.rebuild_fraction * self.skin / 2) ** 2,
+                        axis=1,
+                    )
         previous = self._orthogonal if same else None
         fast = previous is not None
         width = None
         if not fast:
-            self.skin = 0.2 * self.rcut
+            self.skin = (
+                0.2 * self.rcut
+                if self._requested_skin is None
+                else self._requested_skin
+            )
             diagonal = np.zeros_like(cells)
             diagonal[:, (0, 1, 2), (0, 1, 2)] = cells[:, (0, 1, 2), (0, 1, 2)]
             lengths = cells[:, (0, 1, 2), (0, 1, 2)]
@@ -204,8 +232,14 @@ class Neighbors:
                 fast = False
             else:
                 if previous is None:
-                    width = estimate_width(coords.shape[1], cells, 1.2 * self.rcut)
-                    if width > 256 and np.all(lengths > 2.1 * self.rcut):
+                    width = estimate_width(
+                        coords.shape[1], cells, self.rcut + self.skin
+                    )
+                    if (
+                        self._requested_skin is None
+                        and width > 256
+                        and np.all(lengths > 2.1 * self.rcut)
+                    ):
                         short = estimate_width(coords.shape[1], cells, 1.05 * self.rcut)
                         if short <= 256:
                             self.skin = 0.05 * self.rcut
@@ -240,6 +274,8 @@ class Neighbors:
                     self.rcut,
                     width,
                     source_csr=self.heat_current,
+                    **({"compact": self.compact} if self.compact != "auto" else {}),
+                    **({"build": self.build} if self.build != "auto" else {}),
                 )
                 self._coords = coords.copy()
             elif partial:
@@ -249,7 +285,11 @@ class Neighbors:
             self._cells = cells.copy()
         else:
             self._orthogonal = None
-            self.skin = 0.2 * self.rcut
+            self.skin = (
+                0.2 * self.rcut
+                if self._requested_skin is None
+                else self._requested_skin
+            )
             images = (
                 self._image_shifts(coords, cells)
                 if self.device.type == "cuda"
@@ -259,6 +299,11 @@ class Neighbors:
                 self._build(coords, cells)
             else:
                 self._build_torch(coords, cells, *images)
+        if previous is None or not fast:
+            self._graph = None
+            self._graph_input = None
+            self._graph_output = None
+            self._graph_stream = None
         return True
 
     def device_graph(self, x):

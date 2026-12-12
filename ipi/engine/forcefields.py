@@ -550,6 +550,16 @@ class FFDirect(ForceField):
             print("Error trace: ")
             raise err
 
+    def stop(self):
+        super().stop()
+        if self.pes == "deepmd" and getattr(self.driver, "backend", None) == "dpa4c":
+            from ipi.pes.dp_tools.parallel import ParallelDPA4C
+
+            impl = self.driver.impl
+            if isinstance(impl, ParallelDPA4C):
+                with self._threadlock:
+                    impl.close()
+
     def poll(self):
         """Polls the forcefield checking if there are requests that should
         be answered, and if necessary evaluates the associated forces and energy."""

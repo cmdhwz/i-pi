@@ -21,7 +21,7 @@ class EMD:
     ``dt_fs`` is the underlying step in fs, before multiplication by ``stride``.
     """
 
-    def __init__(self, sim, mode, stride):
+    def __init__(self, sim, mode, stride, heat_model=None):
         if mode not in ("nve", "centroid"):
             raise ValueError("mode must be 'nve' or 'centroid'")
         try:
@@ -121,7 +121,8 @@ class EMD:
         self.dt_fs = float(unit_to_user("time", "femtosecond", dt))
         self.steps, self.samples, self.temperatures = [], [], []
         self.dof = dof
-        if mode == "nve":
+        self._separate_heat = heat_model is not None
+        if mode == "nve" and not self._separate_heat:
             self.impl = ff.driver.impl
             self.impl.enable_heat_current()
             self.impl.sample_heat = False
@@ -134,10 +135,41 @@ class EMD:
             from .canonical import DPA4C
 
             self.impl = DPA4C(
-                ff.pars["model"], ff.driver.symbols, ff.pars.get("op_library")
+                heat_model if heat_model is not None else ff.pars["model"],
+                ff.driver.symbols,
+                ff.pars.get("op_library"),
             )
             self.impl.enable_heat_current()
-            self.impl.sample_heat = True
+            self.impl.sample_heat = False
+            if self._separate_heat:
+                if mode == "centroid":
+                    coords = dstrip(ref.beads.qc).reshape(1, -1, 3) * _BOHR
+                    cells = dstrip(ref.cell.h).T[None, :, :] * _BOHR
+                else:
+                    coords, cells = self._nve_positions()
+                reference = ff.driver.impl.eval(coords, cells)
+                candidate = self.impl.eval(coords, cells)
+                if any(
+                    not np.allclose(a, b, rtol=1e-5, atol=1e-6)
+                    for a, b in zip(reference[:2], candidate[:2])
+                ):
+                    raise ValueError(
+                        "Heat model energy or force differs from dynamics model"
+                    )
+            if mode == "nve":
+                ff.batch_size = len(systems)
+                for s in systems:
+                    s.forces.queue()
+                for s in systems:
+                    _ = s.forces.f
+
+    def _nve_positions(self):
+        coords = (
+            np.stack([dstrip(s.beads.q)[0].reshape(-1, 3) for s in self.systems])
+            * _BOHR
+        )
+        cells = np.stack([dstrip(s.cell.h).T for s in self.systems]) * _BOHR
+        return coords, cells
 
     def step(self, step):
         sampled = (step + 1) % self.stride == 0
@@ -149,6 +181,7 @@ class EMD:
             coords = dstrip(s.beads.qc).reshape(1, -1, 3) * _BOHR
             cell = dstrip(s.cell.h).T[None, :, :] * _BOHR
             velocity = (dstrip(s.beads.pc) / dstrip(s.beads.m3)[0]).reshape(1, -1, 3)
+            self.impl.sample_heat = True
             current = self.impl.centroid_heat(coords, cell, velocity, self.masses)
             temperatures = np.array(
                 [unit_to_user("temperature", "kelvin", s.ensemble.temp)]
@@ -159,7 +192,8 @@ class EMD:
                 integ.mtsprop_ba(0)
                 integ.qcstep()
                 integ.nm.free_qstep()
-            self.impl.sample_heat = sampled
+            if not self._separate_heat:
+                self.impl.sample_heat = sampled
             for s in self.systems:
                 s.forces.queue()
             for s in self.systems:
@@ -175,6 +209,10 @@ class EMD:
                     for s in self.systems
                 ]
             )
+            if self._separate_heat:
+                coords, cells = self._nve_positions()
+                self.impl.sample_heat = True
+                self.impl.eval(coords, cells)
             current = self.impl.heat_current(velocities, self.masses)
             temperatures = np.array(
                 [

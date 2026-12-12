@@ -170,6 +170,85 @@ Trapezoidal integration uses the sample interval and each trajectory's
 1/(k_B T² V) before averaging. The resulting running integrals require
 separate convergence and uncertainty checks.
 
+## Optional DPA4C optimizations
+
+Set `batch_size` to the full bead count. Choose at most one of the following
+parameters inside the existing `<parameters>` dictionary.
+
+* `devices:0+1` partitions each batch across two visible CUDA devices. Each
+  spawned worker has its own model and neighbor list. The parent exchanges
+  positions, cells, energies, forces and total virials through shared host memory.
+  `devices:0` exercises the same IPC on one device. Protect Python entry points
+  with `if __name__ == "__main__":` when using this mode.
+* `microbatch:8` schedules consecutive groups of eight frames on two streams
+  on the current GPU. Each shard retains its own model and neighbor buffers.
+  Measure memory and time on the target GPU before enabling it.
+
+Optional neighbor settings are `skin:0.8` (Å), `rebuild_fraction:0.75`,
+`compact:cache` and `build:cell`. With the fractional threshold a bead crossing
+half the skin triggers a refresh of all beads already above 75% of that
+threshold. The default fraction is 1. The default `compact:auto` chooses
+between cached vectors and a bit mask. Explicit `mask` requires no source CSR.
+The default builder uses the dense scan. The cell builder sorts by cell and
+restores atom order for each row, falling back to dense for unsupported grids.
+These options do not change the physical model cutoff.
+
+From a matching DeePMD-kit checkout, export a dynamics package with
+`dp --pt-expt freeze -c model.ckpt.pt -o dynamics.pt2 --compress --single-rank --no-atomic-virial`.
+This retains the total virial. To sample heat with this package, supply
+`--heat-model full.pt2` to `tools/py/deepmd_emd.py`. Use the same weights and
+type map. The initial energy and force comparison only checks one configuration.
+On sampling steps the separate model evaluates the NVE configurations or the
+RPMD centroid. In a single-device NVE calculation a single full model can be
+faster at high sampling frequency because it reuses the force evaluation.
+
+### Single-GPU resident dynamics
+
+Run from the repository root. Paths inside the XML and relative output paths
+are resolved in the XML directory.
+
+```bash
+python tools/py/deepmd_resident.py input.xml --steps 100 --graph --stride 10 --checkpoint-stride 50
+python tools/py/deepmd_resident.py input.xml --steps 100 --graph --resume
+```
+
+The standalone runner supports one unthreaded system, one short-range full-bead
+DPA4C batch without source CSR, physical masses, and a fixed positive diagonal
+cell. Use 1–4096 atoms and a box compatible with the conservative FP32
+candidate search. Use NVE/RPMD or NVT with PILE-L or single-bead Langevin.
+It supports exact and Cayley propagation, OBABO and BAOAB, and optional
+centroid momentum removal. It excludes RPC, MTS, bias, atom constraints,
+open paths and bosons. Use the regular i-PI engine for EMD and other XML
+output, exchange or motion features. The runner uses its own device-side
+neighbor checks and dense builder. Set `skin` explicitly for tuning.
+
+`--seed` controls PyTorch's GPU thermostat draws. The initial state still
+comes from the XML. The GPU sequence differs from NumPy's. The runner writes
+`resident.jsonl` scalars, an atomic-unit `resident.pt` checkpoint including RNG
+state, and optional q/p snapshots at `--snapshot-stride`. Resume accepts this
+checkpoint format. Keep the model, simulation parameters and fitting precision
+fixed. A chunk is rolled back and retried with larger neighbor capacity on
+overflow. `--chunk` bounds the interval between host safety checks.
+
+### Equilibrium sampling inputs
+
+These examples generate new XML files from a single-system NVT PILE-L XML
+initialized from XYZ. RPC/MTS also accepts a multi-bead NVE input for RPMD.
+The commands do not start trajectories.
+
+```bash
+python tools/py/deepmd_sampling.py input.xml rpc.xml --method rpc-mts --reference ref.pt2 --contracted 4 --inner 2
+python tools/py/deepmd_sampling.py input.xml sc.xml --method sc --beads 8
+python tools/py/deepmd_sampling.py input.xml piglet.xml --method piglet --beads 8 --piglet-xml matching.xml
+```
+
+The RPC/MTS inner force is the reference potential on every bead. The outer
+force is target minus reference at the contracted bead count. The source XML
+timestep is the outer step. Validate the approximation against full-bead runs
+at the same physical conditions. SC and PIGLET serve equilibrium sampling.
+PIGLET requires matching bead count and temperature in the parameter XML.
+Keep real-time RPMD correlation runs separate from these equilibrium methods.
+
 ## Native `dp_ipi` socket driver
 
 Use the matching batch-enabled i-PI and DeePMD-kit builds, with a `dp_ipi`

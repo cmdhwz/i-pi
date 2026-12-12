@@ -87,6 +87,41 @@ class DeepMDTest(unittest.TestCase):
         np.testing.assert_allclose(driver.impl.received[1][0], self.cell.T * _BOHR)
         np.testing.assert_allclose(result[2], np.arange(9).reshape(3, 3).T / _HARTREE)
 
+    def test_dpa_parallel_parameter_validation(self):
+        from ipi.pes.dp_tools import parallel
+
+        class Adapter:
+            def __init__(self, model, symbols, library, **kwargs):
+                self.options = kwargs
+
+        with (
+            patch.dict(
+                sys.modules,
+                {"ipi.pes.dp_tools.canonical": types.SimpleNamespace(DPA4C=Adapter)},
+            ),
+            patch.object(parallel, "ParallelDPA4C", Adapter),
+        ):
+            for value, expected in (
+                (0, [0]),
+                ("0", [0]),
+                ("1+0", [1, 0]),
+                ("1|0", [1, 0]),
+            ):
+                driver = DeepMD_driver(
+                    "m", str(self.path), backend="dpa4c", devices=value
+                )
+                self.assertEqual(driver.impl.options["devices"], expected)
+            for value in (0, -1, 1.5, "1.5", True):
+                with self.assertRaises(ValueError):
+                    DeepMD_driver(
+                        "m", str(self.path), backend="dpa4c", microbatch=value
+                    )
+            for value in ([], "", " "):
+                with self.assertRaises(ValueError):
+                    DeepMD_driver("m", str(self.path), backend="dpa4c", devices=value)
+            driver = DeepMD_driver("m", str(self.path), backend="dpa4c", microbatch="3")
+            self.assertEqual(driver.impl.options["microbatch"], 3)
+
     def test_readonly_inputs_and_repeated_results(self):
         driver = DeepMD_driver("model.pb", str(self.path))
         pos = self.pos.copy()

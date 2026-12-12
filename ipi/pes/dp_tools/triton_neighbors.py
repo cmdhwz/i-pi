@@ -70,6 +70,92 @@ def _build(
 
 
 @triton.jit
+def _build_cell(
+    X,
+    L,
+    CELL,
+    ORDER,
+    OFFSETS,
+    COUNTS,
+    CAND,
+    N: tl.constexpr,
+    R2: tl.constexpr,
+    WIDTH,
+    NX: tl.constexpr,
+    NY: tl.constexpr,
+    NZ: tl.constexpr,
+    OCC: tl.constexpr,
+    BLOCK: tl.constexpr,
+    BEADS=None,
+):
+    local_row = tl.program_id(0)
+    local_bead = local_row // N
+    bead = tl.load(BEADS + local_bead) if BEADS is not None else local_bead
+    atom = local_row % N
+    row = bead * N + atom
+    cell = tl.load(CELL + local_row) % (NX * NY * NZ)
+    cx = cell // (NY * NZ)
+    cy = (cell // NZ) % NY
+    cz = cell % NZ
+    k = tl.arange(0, BLOCK)
+    group = k // OCC
+    gy: tl.constexpr = 2 if NY == 2 else 3
+    gz: tl.constexpr = 2 if NZ == 2 else 3
+    gx: tl.constexpr = 2 if NX == 2 else 3
+    ox = group // (gy * gz) - 1
+    oy = (group // gz) % gy - 1
+    oz = group % gz - 1
+    valid_cell = group < gx * gy * gz
+    nx = (cx + ox + NX) % NX
+    ny = (cy + oy + NY) % NY
+    nz = (cz + oz + NZ) % NZ
+    key = local_bead * (NX * NY * NZ) + (nx * NY + ny) * NZ + nz
+    start = tl.load(OFFSETS + key, valid_cell, other=0)
+    end = tl.load(OFFSETS + key + 1, valid_cell, other=0)
+    index = start + k % OCC
+    j = tl.load(ORDER + index, valid_cell & (index < end), other=N) % (N + 1)
+    x = tl.load(X + local_row * 3 + 0)
+    y = tl.load(X + local_row * 3 + 1)
+    z = tl.load(X + local_row * 3 + 2)
+    dx = tl.load(X + (local_bead * N + j) * 3 + 0, j < N, other=0) - x
+    dy = tl.load(X + (local_bead * N + j) * 3 + 1, j < N, other=0) - y
+    dz = tl.load(X + (local_bead * N + j) * 3 + 2, j < N, other=0) - z
+    lx = tl.load(L + bead * 3 + 0)
+    ly = tl.load(L + bead * 3 + 1)
+    lz = tl.load(L + bead * 3 + 2)
+    sx = tl.where(dx >= 0.5 * lx, -1, tl.where(dx < -0.5 * lx, 1, 0))
+    sy = tl.where(dy >= 0.5 * ly, -1, tl.where(dy < -0.5 * ly, 1, 0))
+    sz = tl.where(dz >= 0.5 * lz, -1, tl.where(dz < -0.5 * lz, 1, 0))
+    dx += sx * lx
+    dy += sy * ly
+    dz += sz * lz
+    valid = (j < N) & (j != atom) & (dx * dx + dy * dy + dz * dz <= R2)
+    rank = tl.cumsum(valid.to(tl.int32), 0) - 1
+    encoded = j | ((sx + 1) << 12) | ((sy + 1) << 14) | ((sz + 1) << 16)
+    tl.store(CAND + row * WIDTH + rank, encoded, valid & (rank < WIDTH))
+    count = tl.sum(valid.to(tl.int32), 0)
+    if BEADS is not None:
+        tl.store(CAND + row * WIDTH + k, -1, (k >= count) & (k < WIDTH))
+    tl.store(COUNTS + local_row, count)
+
+
+@triton.jit
+def _sort_cell_candidates(
+    CAND, N: tl.constexpr, WIDTH, BLOCK: tl.constexpr, BEADS=None
+):
+    local_row = tl.program_id(0)
+    bead = tl.load(BEADS + local_row // N) if BEADS is not None else local_row // N
+    row = bead * N + local_row % N
+    k = tl.arange(0, BLOCK)
+    encoded = tl.load(CAND + row * WIDTH + k, k < WIDTH, other=-1)
+    # Sort by atom number while carrying the six image bits with it.
+    key = tl.where(encoded >= 0, ((encoded & 4095) << 6) | (encoded >> 12), 0x7FFFFFFF)
+    key = tl.sort(key, descending=False)
+    encoded = tl.where(key == 0x7FFFFFFF, -1, (key >> 6) | ((key & 63) << 12))
+    tl.store(CAND + row * WIDTH + k, encoded, k < WIDTH)
+
+
+@triton.jit
 def _geometry(X, L, CAND, N: tl.constexpr, WIDTH, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     bead = row // N
@@ -211,14 +297,31 @@ def estimate_width(n, cells, radius):
 
 
 class OrthogonalNeighbors:
-    def __init__(self, coords, cells, radius, rcut, width=None, *, source_csr=False):
+    def __init__(
+        self,
+        coords,
+        cells,
+        radius,
+        rcut,
+        width=None,
+        *,
+        source_csr=False,
+        compact="auto",
+        build="auto",
+    ):
         self.batch, self.n, _ = coords.shape
         self.rcut = rcut
         self.source_csr = source_csr
+        self.compact = compact
+        self.build = build
         self.box = torch.as_tensor(
             cells[:, (0, 1, 2), (0, 1, 2)].copy(), device=coords.device
         )
         lengths = cells[:, (0, 1, 2), (0, 1, 2)]
+        self._cell_shape = tuple(
+            max(2, int(length / (radius * (1 + 2**-10))))
+            for length in lengths.min(axis=0)
+        )
         expanded = radius * (1 + 2**-12)
         # At L <= 128r, 16 FP32 epsilons of L bound the accumulated
         # conversion, subtraction, image-shift and norm rounding by 2^-12 r.
@@ -301,18 +404,47 @@ class OrthogonalNeighbors:
             x = x.to(torch.float32)
         counts = torch.empty(rows, dtype=torch.int32, device=coords.device)
         block = triton.next_power_of_2(self.n)
-        _build[(rows,)](
-            x,
-            self._build_box,
-            counts,
-            self.candidates,
-            self.n,
-            self._build_r2,
-            self.width,
-            block,
-            bead_indices,
-            num_warps=4,
-        )
+        cell_args = self._cell_args(x, bead_indices) if self.build == "cell" else None
+        if cell_args is not None:
+            cell, order, offsets, occ, cell_block = cell_args
+            _build_cell[(rows,)](
+                x,
+                self._build_box,
+                cell,
+                order,
+                offsets,
+                counts,
+                self.candidates,
+                self.n,
+                self._build_r2,
+                self.width,
+                *self._cell_shape,
+                occ,
+                cell_block,
+                bead_indices,
+                num_warps=4,
+            )
+            _sort_cell_candidates[(rows,)](
+                self.candidates,
+                self.n,
+                self.width,
+                triton.next_power_of_2(self.width),
+                bead_indices,
+                num_warps=4,
+            )
+        else:
+            _build[(rows,)](
+                x,
+                self._build_box,
+                counts,
+                self.candidates,
+                self.n,
+                self._build_r2,
+                self.width,
+                block,
+                bead_indices,
+                num_warps=4,
+            )
         maximum = counts.max()
         if self.source_csr:
             encoded = self.candidates
@@ -336,6 +468,35 @@ class OrthogonalNeighbors:
             )
         return int(maximum.item())
 
+    def _cell_args(self, x, beads):
+        nx, ny, nz = self._cell_shape
+        cells = nx * ny * nz
+        batch = x.shape[0] // self.n
+        if cells * batch > 8_000_000:
+            return None
+        box = self._build_box if beads is None else self._build_box[beads]
+        dimensions = torch.tensor((nx, ny, nz), device=x.device, dtype=x.dtype)
+        xyz = torch.floor(x.reshape(batch, self.n, 3) / box[:, None, :] * dimensions)
+        xyz = torch.minimum(torch.maximum(xyz, torch.zeros_like(xyz)), dimensions - 1)
+        xyz = xyz.to(torch.int64)
+        cell = (xyz[..., 0] * ny + xyz[..., 1]) * nz + xyz[..., 2]
+        cell += torch.arange(batch, device=x.device)[:, None] * cells
+        cell = cell.reshape(-1)
+        order = torch.argsort(cell, stable=True)
+        offsets = torch.searchsorted(
+            cell[order], torch.arange(batch * cells + 1, device=x.device)
+        )
+        occ = int((offsets[1:] - offsets[:-1]).max().item())
+        occ = triton.next_power_of_2(max(1, occ))
+        neighbors = (
+            (2 if nx == 2 else 3) * (2 if ny == 2 else 3) * (2 if nz == 2 else 3)
+        )
+        block = triton.next_power_of_2(max(self.width, neighbors * occ))
+        if block > 8192 or block > 2 * triton.next_power_of_2(self.n):
+            return None
+        # ORDER contains flattened indices; convert to indices within each bead.
+        return cell, order.remainder(self.n), offsets, occ, block
+
     def __call__(self, x, sample_source=False):
         rows_count = self.batch * self.n
         # Each atom moved less than half the skin since rebuilding. Any edge
@@ -349,6 +510,12 @@ class OrthogonalNeighbors:
             and self.batch >= 8
             and block >= 32
         )
+        if getattr(self, "compact", "auto") == "cache":
+            use_mask = False
+        elif getattr(self, "compact", "auto") == "mask":
+            if sample_source:
+                raise ValueError("mask compaction does not support source CSR")
+            use_mask = True
         mask = temp_source = temp_vectors = None
         if use_mask:
             mask = torch.empty(

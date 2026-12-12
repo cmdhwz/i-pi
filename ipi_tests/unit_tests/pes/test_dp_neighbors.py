@@ -8,6 +8,16 @@ pytest.importorskip("scipy")
 from ipi.pes.dp_tools.neighbors import Neighbors
 
 
+def test_skin_and_rebuild_fraction_accept_strings_and_reject_nonfinite():
+    neighbors = Neighbors(6, "cpu", skin="1.2", rebuild_fraction="0.75")
+    assert neighbors.skin == 1.2
+    assert neighbors.rebuild_fraction == 0.75
+    for key in ("skin", "rebuild_fraction"):
+        for value in ("nan", "inf", "-inf"):
+            with pytest.raises(ValueError):
+                Neighbors(6, "cpu", **{key: value})
+
+
 def compare(neighbors, coords, cells):
     source, vectors, rows, source_rows, source_order = neighbors(coords, cells)
     source, vectors = source.numpy(), vectors.numpy()

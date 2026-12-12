@@ -27,6 +27,9 @@ def main():
     parser.add_argument("input", help="i-PI XML input")
     parser.add_argument("--mode", choices=("nve", "centroid"), default="nve")
     parser.add_argument("--stride", type=int, default=1)
+    parser.add_argument(
+        "--heat-model", help="PT2 model with atomic outputs for heat-current sampling"
+    )
     parser.add_argument("--max-lag", type=int, required=True)
     parser.add_argument("--output", default="emd.npz")
     parser.add_argument("--subtract-mean", action="store_true")
@@ -48,7 +51,7 @@ def main():
                 f"Only {expected} samples are available from the configured run; "
                 f"--max-lag {args.max_lag} requires at least {args.max_lag + 1}"
             )
-        observer = EMD(sim, args.mode, args.stride)
+        observer = EMD(sim, args.mode, args.stride, heat_model=args.heat_model)
         started = True
         sim.run(step_fn=observer.step)
     finally:
