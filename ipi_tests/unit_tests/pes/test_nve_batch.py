@@ -23,6 +23,51 @@ def test_graph_setting_controls_dpa4c_fallback(monkeypatch, graph, initial, expe
     assert obj.model._graph_enabled is expected
 
 
+def test_skin_forwarded_and_generic_rejected(monkeypatch):
+    pytest.importorskip("torch")
+    from ipi.pes.dp_tools import canonical
+
+    class FakeDPA4C:
+        def __init__(self, model, symbols, op_library, *, skin):
+            self.skin = skin
+
+    monkeypatch.setattr(canonical, "DPA4C", FakeDPA4C)
+    assert BatchNVE("unused", ["H"], skin=0.7).model.skin == 0.7
+    with pytest.raises(ValueError, match="only supported"):
+        BatchNVE("unused", ["H"], backend="deepmd", skin=0.7)
+    with pytest.raises(ValueError, match="positive"):
+        BatchNVE("unused", ["H"], skin=0.0)
+
+
+@pytest.mark.parametrize("atoms", [1, 129, 257])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("flat", [False, True])
+def test_fused_heat_current_matches_original(atoms, dtype, flat):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    from ipi.pes.dp_tools.canonical import reduce_heat_current
+    from ipi.pes.dp_tools.nve_batch import _V_AU
+    from ipi.pes.dp_tools.triton_current import reduce_heat_current_fused
+    from ipi.utils.units import Constants
+
+    torch.manual_seed(123)
+    device = "cuda"
+    vel = torch.randn((2, atoms, 3), device=device, dtype=torch.float64) * 0.01
+    mass = torch.rand(atoms, device=device, dtype=torch.float64) + 1
+    energy = torch.randn((2, atoms, 1), device=device, dtype=getattr(torch, dtype))
+    virial = torch.randn((2, atoms, 3, 3), device=device, dtype=getattr(torch, dtype))
+    if flat:
+        energy, virial = energy.reshape(-1), virial.reshape(2, atoms, 9)
+        vel = vel.transpose(1, 2).contiguous().transpose(1, 2)
+    expected = reduce_heat_current(
+        vel, mass * Constants.amu, energy, virial, vel / _V_AU
+    )
+    actual = reduce_heat_current_fused(vel, mass, energy, virial)
+    torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+
+
 def test_resident_graph_pool_reused_for_new_batch():
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
@@ -59,6 +104,59 @@ def test_resident_graph_pool_reused_for_new_batch():
         pools.append(owners[-1].pool())
     assert owners[0] is not owners[1]
     assert pools[0] == pools[1]
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_resident_force_gather_builds_sources_each_step(monkeypatch, full):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    from ipi.pes.dp_tools import resident_neighbors
+
+    seen = []
+    original = resident_neighbors.ResidentNeighbors
+
+    class TrackedNeighbors(original):
+        def __init__(self, *args, **kwargs):
+            seen.append(("init", args[3], kwargs["heat"]))
+            super().__init__(*args, **kwargs)
+
+        def graph(self, coords, sample_source=False):
+            seen.append(("graph", sample_source))
+            return super().graph(coords, sample_source=sample_source)
+
+    class Model:
+        device = torch.device("cuda", torch.cuda.current_device())
+        source_csr = False
+        _heat_supported = full
+        _graph_enabled = False
+        neighbors = SimpleNamespace(rcut=2.0)
+
+        def _set_batch(self, batch, atoms):
+            pass
+
+        def _pack(self, graph, batch, atoms, *, energy_force_only):
+            assert not self.sample_heat
+            return (
+                torch.zeros(batch, dtype=torch.float64, device=self.device),
+                torch.zeros((batch, atoms, 3), dtype=torch.float64, device=self.device),
+            )
+
+    monkeypatch.setenv("DP_IPI_FORCE_GATHER", "1")
+    monkeypatch.setattr(resident_neighbors, "ResidentNeighbors", TrackedNeighbors)
+    obj = BatchNVE.__new__(BatchNVE)
+    obj.symbols, obj.backend, obj.heat, obj.graph = ("H", "O"), "dpa4c", False, False
+    obj.model, obj._resident_stream, obj._graph_pool_owners = Model(), None, {}
+    obj.skin = 0.7
+    q = np.array([[[1.0, 1.0, 1.0], [4.0, 4.0, 4.0]]])
+    obj.run(q, np.zeros_like(q), [1.0, 16.0], np.eye(3)[None] * 20, 0.5, 2)
+    assert seen == [
+        ("init", 0.7, full),
+        ("graph", full),
+        ("graph", full),
+        ("graph", full),
+    ]
 
 
 class Harmonic:

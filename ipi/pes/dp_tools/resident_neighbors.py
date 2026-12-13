@@ -61,7 +61,7 @@ def _rebuild(
     bead, atom = row // N, row % N
     if tl.load(DIRTY + bead):
         j = tl.arange(0, BLOCK)
-        tl.store(CAND + row * WIDTH + j, -1, j < WIDTH)
+        tl.store(CAND + row.to(tl.int64) * WIDTH + j, -1, j < WIDTH)
         tl.debug_barrier()
         x, y, z = (
             tl.load(X + row * 3),
@@ -83,7 +83,9 @@ def _rebuild(
         valid = (j < N) & (j != atom) & (dx * dx + dy * dy + dz * dz <= R2)
         rank = tl.cumsum(valid.to(tl.int32), 0) - 1
         encoded = j | ((sx + 1) << 12) | ((sy + 1) << 14) | ((sz + 1) << 16)
-        tl.store(CAND + row * WIDTH + rank, encoded, valid & (rank < WIDTH))
+        tl.store(
+            CAND + row.to(tl.int64) * WIDTH + rank, encoded, valid & (rank < WIDTH)
+        )
         tl.atomic_or(
             OVERFLOW + bead, (tl.sum(valid.to(tl.int32), 0) > WIDTH).to(tl.int32)
         )
@@ -98,31 +100,36 @@ def _build_reverse(
     N: tl.constexpr,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    SEARCH_STEPS: tl.constexpr,
 ):
     row = tl.program_id(0)
     bead, atom = row // N, row % N
     if tl.load(DIRTY + bead):
         k = tl.arange(0, BLOCK)
-        encoded = tl.load(CAND + row * WIDTH + k, k < WIDTH, other=-1)
+        encoded = tl.load(CAND + row.to(tl.int64) * WIDTH + k, k < WIDTH, other=-1)
         valid = (k < WIDTH) & (encoded >= 0)
         neighbor = encoded & 4095
         other_row = bead * N + tl.where(valid, neighbor, 0)
         lo = tl.full((BLOCK,), 0, tl.int32)
         hi = tl.full((BLOCK,), WIDTH, tl.int32)
-        while tl.sum((lo < hi).to(tl.int32), 0) > 0:
+        for _ in range(SEARCH_STEPS):
             mid = (lo + hi) // 2
             entry = tl.load(
-                CAND + other_row * WIDTH + mid, valid & (mid < WIDTH), other=-1
+                CAND + other_row.to(tl.int64) * WIDTH + mid,
+                valid & (mid < WIDTH),
+                other=-1,
             )
             key = tl.where(entry >= 0, entry & 4095, N)
             advance = (lo < hi) & (key < atom)
             hi = tl.where((lo < hi) & ~advance, mid, hi)
             lo = tl.where(advance, mid + 1, lo)
-        entry = tl.load(CAND + other_row * WIDTH + lo, valid & (lo < WIDTH), other=-1)
+        entry = tl.load(
+            CAND + other_row.to(tl.int64) * WIDTH + lo, valid & (lo < WIDTH), other=-1
+        )
         found = valid & (entry >= 0) & ((entry & 4095) == atom)
         tl.store(
-            REVERSE + row * WIDTH + k,
-            tl.where(found, other_row * WIDTH + lo, -1),
+            REVERSE + row.to(tl.int64) * WIDTH + k,
+            tl.where(found, other_row.to(tl.int64) * WIDTH + lo, -1),
             k < WIDTH,
         )
         missing = tl.sum((valid & ~found).to(tl.int32), 0) > 0
@@ -157,8 +164,11 @@ class ResidentNeighbors:
         self.heat = heat
         if heat:
             rows = self.b * self.n
+            capacity = rows * self.owner.width
             self.owner.reverse_order = torch.empty(
-                rows * self.owner.width, dtype=torch.int64, device=coords.device
+                capacity,
+                dtype=torch.int32 if capacity <= 2**31 - 1 else torch.int64,
+                device=coords.device,
             )
             self.owner.reverse_rows = (
                 torch.arange(rows + 1, dtype=torch.int64, device=coords.device)
@@ -179,6 +189,7 @@ class ResidentNeighbors:
             self.n,
             self.owner.width,
             triton.next_power_of_2(self.owner.width),
+            self.owner.width.bit_length(),
             num_warps=4,
         )
 

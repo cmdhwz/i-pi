@@ -1,6 +1,7 @@
 """Independent, batched velocity-Verlet trajectories in DeePMD units."""
 
 import json
+import os
 import warnings
 from pathlib import Path
 
@@ -22,18 +23,31 @@ class BatchNVE:
     """
 
     def __init__(
-        self, model, symbols, backend="dpa4c", op_library=None, heat=False, graph=True
+        self,
+        model,
+        symbols,
+        backend="dpa4c",
+        op_library=None,
+        heat=False,
+        graph=True,
+        skin=None,
     ):
         self.symbols = tuple(symbols)
         if not self.symbols:
             raise ValueError("at least one atom is required")
         self.backend, self.heat, self.graph = backend, bool(heat), bool(graph)
+        if skin is not None and (not np.isfinite(skin) or skin <= 0):
+            raise ValueError("skin must be positive and finite")
+        if skin is not None and backend != "dpa4c":
+            raise ValueError("skin is only supported by the dpa4c backend")
+        self.skin = skin
         self._resident_stream = None
         self._graph_pool_owners = {}
         if backend == "dpa4c":
             from .canonical import DPA4C
 
-            self.model = DPA4C(model, self.symbols, op_library)
+            options = {} if skin is None else {"skin": skin}
+            self.model = DPA4C(model, self.symbols, op_library, **options)
             if not self.graph:
                 self.model._graph_enabled = False
             if self.heat:
@@ -95,7 +109,8 @@ class BatchNVE:
 
     def run(self, q, v, masses, cells, dt_fs, steps, stride=1, remove_com=False):
         q, v, masses, cells = (
-            np.array(x, dtype=np.float64, copy=True) for x in (q, v, masses, cells)
+            np.array(x, dtype=np.float64, copy=True, order="C")
+            for x in (q, v, masses, cells)
         )
         n = len(self.symbols)
         if q.ndim != 3 or q.shape[1:] != (n, 3) or not len(q):
@@ -251,10 +266,9 @@ class BatchNVE:
     def _resident(self, q, v, masses, cells, dt, steps, stride, dof):
         import torch
 
-        from .canonical import reduce_heat_current
-
         try:
             from .resident_neighbors import ResidentNeighbors
+            from .triton_current import reduce_heat_current_fused
             from .triton_neighbors import estimate_width
         except ImportError as exc:
             if exc.name == "triton" or (exc.name and exc.name.startswith("triton.")):
@@ -265,12 +279,14 @@ class BatchNVE:
         if model.source_csr:
             return None
         rcut = model.neighbors.rcut
-        skin = 0.2 * rcut
+        requested_skin = getattr(self, "skin", None)
+        skin = 0.2 * rcut if requested_skin is None else requested_skin
         diagonal = np.zeros_like(cells)
         diagonal[:, range(3), range(3)] = cells[:, range(3), range(3)]
         lengths = cells[:, range(3), range(3)]
         if (
-            np.array_equal(cells, diagonal)
+            requested_skin is None
+            and np.array_equal(cells, diagonal)
             and np.all(lengths > 2.1 * rcut)
             and estimate_width(len(self.symbols), cells, rcut + skin) > 256
             and estimate_width(len(self.symbols), cells, 1.05 * rcut) <= 256
@@ -297,15 +313,19 @@ class BatchNVE:
             x = torch.as_tensor(q, device=model.device).clone()
             vel = torch.as_tensor(v, device=model.device).clone()
             mass = torch.as_tensor(masses, device=model.device)
-            mass_au = mass * Constants.amu
             half_kick = (0.5 * dt / (mass * _KINETIC))[None, :, None]
-            neighbors = ResidentNeighbors(x, cells, rcut, skin, heat=self.heat)
+            force_gather = (
+                os.environ.get("DP_IPI_FORCE_GATHER") == "1" and model._heat_supported
+            )
+            neighbors = ResidentNeighbors(
+                x, cells, rcut, skin, heat=self.heat or force_gather
+            )
             model._set_batch(b, n)
 
             def evaluate(sample):
                 model.sample_heat = sample and self.heat
                 return model._pack(
-                    neighbors.graph(x, sample_source=model.sample_heat),
+                    neighbors.graph(x, sample_source=model.sample_heat or force_gather),
                     b,
                     n,
                     energy_force_only=True,
@@ -341,9 +361,7 @@ class BatchNVE:
                     temp.add_(2 * kinetic() / (dof * _KB))
                 if sample and self.heat:
                     current.copy_(
-                        reduce_heat_current(
-                            vel, mass_au, *model._heat_data, vel / _V_AU
-                        )
+                        reduce_heat_current_fused(vel, mass, *model._heat_data)
                     )
 
             graphs = {}

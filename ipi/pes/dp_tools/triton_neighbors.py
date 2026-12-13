@@ -62,10 +62,10 @@ def _build(
     rank = tl.cumsum(valid.to(tl.int32), 0) - 1
     # Low 12 bits hold the atom; three 2-bit fields encode image shifts -1..1.
     encoded = j | ((sx + 1) << 12) | ((sy + 1) << 14) | ((sz + 1) << 16)
-    tl.store(CAND + row * WIDTH + rank, encoded, valid & (rank < WIDTH))
+    tl.store(CAND + row.to(tl.int64) * WIDTH + rank, encoded, valid & (rank < WIDTH))
     count = tl.sum(valid.to(tl.int32), 0)
     if BEADS is not None:
-        tl.store(CAND + row * WIDTH + j, -1, (j >= count) & (j < WIDTH))
+        tl.store(CAND + row.to(tl.int64) * WIDTH + j, -1, (j >= count) & (j < WIDTH))
     tl.store(COUNTS + local_row, count)
 
 
@@ -132,10 +132,10 @@ def _build_cell(
     valid = (j < N) & (j != atom) & (dx * dx + dy * dy + dz * dz <= R2)
     rank = tl.cumsum(valid.to(tl.int32), 0) - 1
     encoded = j | ((sx + 1) << 12) | ((sy + 1) << 14) | ((sz + 1) << 16)
-    tl.store(CAND + row * WIDTH + rank, encoded, valid & (rank < WIDTH))
+    tl.store(CAND + row.to(tl.int64) * WIDTH + rank, encoded, valid & (rank < WIDTH))
     count = tl.sum(valid.to(tl.int32), 0)
     if BEADS is not None:
-        tl.store(CAND + row * WIDTH + k, -1, (k >= count) & (k < WIDTH))
+        tl.store(CAND + row.to(tl.int64) * WIDTH + k, -1, (k >= count) & (k < WIDTH))
     tl.store(COUNTS + local_row, count)
 
 
@@ -147,12 +147,12 @@ def _sort_cell_candidates(
     bead = tl.load(BEADS + local_row // N) if BEADS is not None else local_row // N
     row = bead * N + local_row % N
     k = tl.arange(0, BLOCK)
-    encoded = tl.load(CAND + row * WIDTH + k, k < WIDTH, other=-1)
+    encoded = tl.load(CAND + row.to(tl.int64) * WIDTH + k, k < WIDTH, other=-1)
     # Sort by atom number while carrying the six image bits with it.
     key = tl.where(encoded >= 0, ((encoded & 4095) << 6) | (encoded >> 12), 0x7FFFFFFF)
     key = tl.sort(key, descending=False)
     encoded = tl.where(key == 0x7FFFFFFF, -1, (key >> 6) | ((key & 63) << 12))
-    tl.store(CAND + row * WIDTH + k, encoded, k < WIDTH)
+    tl.store(CAND + row.to(tl.int64) * WIDTH + k, encoded, k < WIDTH)
 
 
 @triton.jit
@@ -160,7 +160,7 @@ def _geometry(X, L, CAND, N: tl.constexpr, WIDTH, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     bead = row // N
     k = tl.arange(0, BLOCK)
-    encoded = tl.load(CAND + row * WIDTH + k, k < WIDTH, other=-1)
+    encoded = tl.load(CAND + row.to(tl.int64) * WIDTH + k, k < WIDTH, other=-1)
     good = (k < WIDTH) & (encoded >= 0)
     j = encoded & 4095
     x = tl.load(X + row * 3 + 0)
@@ -206,7 +206,7 @@ def _active(
         packed = tl.sum(bits << shifts[None, :], axis=1).to(tl.uint32)
         tl.store(MASK + row * (BLOCK // 32) + tl.arange(0, BLOCK // 32), packed)
     else:
-        local = row * WIDTH + k
+        local = row.to(tl.int64) * WIDTH + k
         tl.store(TEMP_SRC + local, tl.where(valid, source, -1), k < WIDTH)
         tl.store(TEMP_VEC + local * 3 + 0, dx, valid)
         tl.store(TEMP_VEC + local * 3 + 1, dy, valid)
@@ -220,7 +220,7 @@ def _write_edges(
 ):
     row = tl.program_id(0)
     k = tl.arange(0, BLOCK)
-    local = row * WIDTH + k
+    local = row.to(tl.int64) * WIDTH + k
     rank = tl.cumsum(valid.to(tl.int32), 0) - 1
     dst = tl.load(ROWS + row) + rank
     if EDGE_MAP is not None:
@@ -250,7 +250,7 @@ def _compact(
 ):
     row = tl.program_id(0)
     k = tl.arange(0, BLOCK)
-    local = row * WIDTH + k
+    local = row.to(tl.int64) * WIDTH + k
     source = tl.load(TEMP_SRC + local, k < WIDTH, other=-1)
     valid = (k < WIDTH) & (source >= 0)
     dx = tl.load(TEMP_VEC + local * 3 + 0, valid, other=0)
@@ -357,7 +357,9 @@ class OrthogonalNeighbors:
         self.placeholder = torch.zeros(2, dtype=torch.int64, device=coords.device)
         if self.source_csr:
             self.reverse_order = torch.empty(
-                rows * self.width, dtype=torch.int64, device=coords.device
+                rows * self.width,
+                dtype=torch.int32 if rows * self.width <= 2**31 - 1 else torch.int64,
+                device=coords.device,
             )
             self.reverse_rows = torch.empty(
                 rows + 1, dtype=torch.int64, device=coords.device
@@ -370,7 +372,11 @@ class OrthogonalNeighbors:
             )
             if self.source_csr:
                 self.reverse_order = torch.empty(
-                    rows * self.width, dtype=torch.int64, device=coords.device
+                    rows * self.width,
+                    dtype=torch.int32
+                    if rows * self.width <= 2**31 - 1
+                    else torch.int64,
+                    device=coords.device,
                 )
             self.rebuild(coords)
 
@@ -559,7 +565,11 @@ class OrthogonalNeighbors:
         source = torch.empty(capacity, dtype=torch.uint32, device=x.device)
         vectors = torch.empty((capacity, 3), dtype=torch.float32, device=x.device)
         edge_map = (
-            torch.empty(capacity, dtype=torch.int64, device=x.device)
+            torch.empty(
+                capacity,
+                dtype=torch.int32 if capacity <= 2**31 - 1 else torch.int64,
+                device=x.device,
+            )
             if sample_source
             else None
         )

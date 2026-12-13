@@ -260,14 +260,20 @@ On sampling steps the separate model evaluates the NVE configurations or the
 RPMD centroid. In a single-device NVE calculation a single full model can be
 faster at high sampling frequency because it reuses the force evaluation.
 
-### Single-GPU resident dynamics
+The DPA4C batch runner accepts `--skin` in angstroms. Omitting it keeps the
+automatic choice. A smaller skin reduces candidate work but increases rebuild
+frequency. The resident heat-current reduction runs after the final velocity
+kick on each sampling step and accumulates both current terms in FP64.
 
-Run from the repository root. Paths inside the XML and relative output paths
-are resolved in the XML directory.
+### GPU-resident dynamics
+
+Run from the repository root. Put `--deepmd-resident` first to select this
+runner. The original `tools/py/deepmd_resident.py` command remains available.
+Paths inside the XML and relative output paths are resolved in the XML directory.
 
 ```bash
-python tools/py/deepmd_resident.py input.xml --steps 100 --graph --stride 10 --checkpoint-stride 50
-python tools/py/deepmd_resident.py input.xml --steps 100 --graph --resume
+python bin/i-pi --deepmd-resident input.xml --steps 100 --graph --stride 10 --checkpoint-stride 50
+python bin/i-pi --deepmd-resident input.xml --steps 100 --graph --resume
 ```
 
 The standalone runner supports one unthreaded system, one short-range full-bead
@@ -287,6 +293,47 @@ state, and optional q/p snapshots at `--snapshot-stride`. Resume accepts this
 checkpoint format. Keep the model, simulation parameters and fitting precision
 fixed. A chunk is rolled back and retried with larger neighbor capacity on
 overflow. `--chunk` bounds the interval between host safety checks.
+
+Multi-bead BAOAB applies both free half steps and PILE-L in one normal-mode
+pass. It uses three real forward FFTs (q, p, real-space noise) and two
+inverse FFTs. This preserves the noise sequence for a fixed rank layout.
+
+#### Distributed PIMD and RPMD
+
+Run one process per GPU with a CUDA PyTorch build supporting NCCL. Use one
+shared XML and output directory. Keep the XML `ffdirect` batch size equal to
+the **total** bead count. Omit `devices` and `microbatch` in the XML.
+Both the atom count and bead count must be divisible by the rank count.
+
+```bash
+torchrun --standalone --nproc-per-node=4 bin/i-pi --deepmd-resident input.xml --distributed --graph --steps 100 --stride 10 --checkpoint-stride 50
+```
+
+Each rank integrates all beads of its own atom slice. Two NCCL all-to-all
+exchanges per evaluation send positions to the bead owners and return forces.
+Momenta stay on the integrating rank. Removing centroid momentum also requires
+small global reductions. In distributed mode `--graph` captures local force
+evaluation only. The host still schedules work and checks safety flags per
+chunk. Rank zero writes the log, snapshots and a checkpoint containing every
+rank's state. Resume with `--resume` and the same process count. The thermostat
+uses `seed + rank`, so different rank counts give different noise sequences.
+
+For multi-bead NVE, add `--centroid-model full.pt2` to sample centroid heat
+current every `--stride` steps. Use the same potential with atomic energy and
+atomic virial outputs. Rank zero evaluates one additional configuration per
+sample and logs convective, potential and total vectors in eV Å/fs. This
+observer never changes the bead forces. The startup comparison checks one
+geometry only. Keep both model files unchanged for restart.
+
+#### Experimental DPA4C reverse reduction
+
+With the matching rebuilt DeePMD operator, `DP_IPI_FORCE_GATHER=1` requests
+a combined source-force and atomic-virial reduction for short-range,
+non-spin C32, lmax 2 models without further blocks or halo atoms. Use a
+canonical PT2 export with atomic virials and optional source CSR. Exports
+without atomic virials discard the source indices and retain the usual
+force calculation. Leave the switch unset unless timings including neighbor
+maintenance show a benefit on the target GPU.
 
 ### Equilibrium sampling inputs
 

@@ -2,12 +2,50 @@ import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
-pytest.importorskip("triton")
+triton = pytest.importorskip("triton")
 
-from ipi.pes.dp_tools.resident_neighbors import ResidentNeighbors
+from ipi.pes.dp_tools.resident_neighbors import ResidentNeighbors, _build_reverse
 from ipi.pes.dp_tools.triton_neighbors import OrthogonalNeighbors
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4, 5, 31, 32, 33])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_reverse_fixed_search_padding_and_missing(width, dtype):
+    n = 6
+    rows = [[j for j in range(n) if j != i][:width] for i in range(n)]
+    candidates = torch.tensor(
+        [row + [-1] * (width - len(row)) for row in rows],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    expected = []
+    missing = False
+    for i, row in enumerate(rows):
+        for j in row:
+            if i in rows[j]:
+                expected.append(j * width + rows[j].index(i))
+            else:
+                expected.append(-1)
+                missing = True
+        expected.extend([-1] * (width - len(row)))
+    reverse = torch.empty(n * width, dtype=dtype, device="cuda")
+    dirty = torch.ones(1, dtype=torch.bool, device="cuda")
+    overflow = torch.zeros(1, dtype=torch.int32, device="cuda")
+    _build_reverse[(n,)](
+        candidates,
+        dirty,
+        reverse,
+        overflow,
+        n,
+        width,
+        triton.next_power_of_2(width),
+        width.bit_length(),
+        num_warps=4,
+    )
+    assert reverse.cpu().tolist() == expected
+    assert overflow.item() == (2 if missing else 0)
 
 
 def test_reverse_matches_stable_sort_after_partial_rebuild_and_capture():
@@ -21,6 +59,7 @@ def test_reverse_matches_stable_sort_after_partial_rebuild_and_capture():
         device="cuda",
     )
     resident = ResidentNeighbors(x, cells, 1.2, 0.5, width=4, heat=True)
+    assert resident.owner.reverse_order.dtype == torch.int32
 
     def compare():
         actual = resident.graph(x, sample_source=True)
@@ -30,6 +69,8 @@ def test_reverse_matches_stable_sort_after_partial_rebuild_and_capture():
         expected = standard(x.reshape(-1, 3), True)
         for a, b in zip(actual, expected):
             torch.testing.assert_close(a, b)
+        assert actual[3].dtype == torch.int64
+        assert actual[4].dtype == torch.int64
         assert not resident.overflow.any().item()
 
     compare()

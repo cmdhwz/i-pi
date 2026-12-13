@@ -43,6 +43,7 @@ def main(argv=None, runner_class=None):
     parser.add_argument("--model", required=True, help="model file, loaded once")
     parser.add_argument("--backend", choices=("dpa4c", "deepmd"), default="dpa4c")
     parser.add_argument("--op-library", help="optional DeePMD custom operator library")
+    parser.add_argument("--skin", type=float, help="DPA4C neighbor skin in Angstrom")
     parser.add_argument(
         "--no-graph", action="store_true", help="disable CUDA graph replay"
     )
@@ -89,6 +90,10 @@ def main(argv=None, runner_class=None):
     parser.add_argument("--stop", type=int, help="exclusive frame stop index")
     parser.add_argument("--restart-out", help="new extended XYZ file of final states")
     args = parser.parse_args(argv)
+    if args.skin is not None and (not np.isfinite(args.skin) or args.skin <= 0):
+        parser.error("skin must be positive and finite")
+    if args.skin is not None and args.backend != "dpa4c":
+        parser.error("--skin is only supported by the dpa4c backend")
     if (
         args.steps < 1
         or args.batch_size < 1
@@ -127,6 +132,7 @@ def main(argv=None, runner_class=None):
             break
         indices, symbols, q, v, masses, cells = zip(*batch)
         if runner is None:
+            options = {} if args.skin is None else {"skin": args.skin}
             runner = runner_class(
                 args.model,
                 symbols[0],
@@ -134,6 +140,7 @@ def main(argv=None, runner_class=None):
                 op_library=args.op_library,
                 heat=args.max_lag is not None,
                 graph=not args.no_graph,
+                **options,
             )
         cells = np.stack(cells)
         out = runner.run(

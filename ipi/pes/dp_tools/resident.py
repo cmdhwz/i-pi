@@ -77,6 +77,11 @@ class Resident:
             self.q.shape[0] // 2 + 1, device=self.q.device, dtype=torch.float64
         )
         self.omega = 2 * self.kt * torch.sin(math.pi * k / self.q.shape[0])
+        self._mode_weights = torch.full_like(self.omega, 2)
+        self._mode_weights[0] = 1
+        if self.q.shape[0] % 2 == 0:
+            self._mode_weights[-1] = 1
+        self._mode_weights = self._mode_weights[:, None, None]
         self.energy, self.f = self.force_fn(self.q)
         self.energy, self.f = self.energy.clone(), self.f.clone()
         self._coeff = self._free_coeff(dt / 2)
@@ -92,6 +97,13 @@ class Resident:
             before = (self.p.square() / (2 * self.mass)).sum()
             self.p.sub_(correction)
             self.com_energy.add_(before - (self.p.square() / (2 * self.mass)).sum())
+
+    def _project_modes(self, p0):
+        total = p0.sum(dim=1, keepdim=True)
+        correction = self.mass * total / self.mass.sum()
+        before = (p0.square() / (2 * self.mass)).sum()
+        p0.sub_(correction)
+        self.com_energy.add_(before - (p0.square() / (2 * self.mass)).sum())
 
     def _free_coeff(self, dt):
         w = self.omega[:, None, None]
@@ -148,6 +160,43 @@ class Resident:
         self.heat.add_(old - (self.p.square() / (2 * self.mass)).sum())
         self._project()
 
+    def _baoab_modes(self):
+        beads = self.q.shape[0]
+        if beads == 1:
+            self._free(self.dt / 2)
+            self._thermostat(self.dt)
+            self._free(self.dt / 2)
+            return
+        noise = torch.randn(
+            self.p.shape,
+            dtype=torch.float64,
+            device=self.p.device,
+            generator=self.generator,
+        )
+        q = torch.fft.rfft(self.q, dim=0, norm="ortho")
+        p = torch.fft.rfft(self.p, dim=0, norm="ortho")
+        noise = torch.fft.rfft(noise, dim=0, norm="ortho")
+        c, s_over_w, ws = self._coeff
+        q, p = c * q + s_over_w * p / self.mass, c * p - ws * self.mass * q
+        old = (
+            self._mode_weights
+            * torch.view_as_real(p).square().sum(-1)
+            / (2 * self.mass)
+        ).sum()
+        c_thermo, scale = self._thermo_coeff
+        p = c_thermo * p + scale * noise
+        new = (
+            self._mode_weights
+            * torch.view_as_real(p).square().sum(-1)
+            / (2 * self.mass)
+        ).sum()
+        self.heat.add_(old - new)
+        if self.fixcom:
+            self._project_modes(p[:1].real)
+        q, p = c * q + s_over_w * p / self.mass, c * p - ws * self.mass * q
+        self.q.copy_(torch.fft.irfft(q, n=beads, dim=0, norm="ortho"))
+        self.p.copy_(torch.fft.irfft(p, n=beads, dim=0, norm="ortho"))
+
     def step(self):
         dt = self.dt
         if self.ensemble == "nvt" and self.splitting == "obabo":
@@ -155,9 +204,7 @@ class Resident:
         self.p.add_(self.f * (dt / 2))
         self._project()
         if self.ensemble == "nvt" and self.splitting == "baoab":
-            self._free(dt / 2)
-            self._thermostat(dt)
-            self._free(dt / 2)
+            self._baoab_modes()
         else:
             self._free(dt / 2, repeat=2)
         energy, force = self.force_fn(self.q)
@@ -230,6 +277,9 @@ def capture_step(engine, neighbors):
         neighbors.reference,
         neighbors.overflow,
     )
+    reverse_order = getattr(neighbors.owner, "reverse_order", None)
+    if reverse_order is not None:
+        tensors += (reverse_order,)
     saved = [tensor.clone() for tensor in tensors]
 
     def restore():

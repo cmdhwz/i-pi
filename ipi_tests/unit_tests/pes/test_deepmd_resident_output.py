@@ -1,24 +1,11 @@
-import importlib.util
 import json
-import sys
-from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("scipy")
 
-MODULE = Path(__file__).resolve().parents[3] / "tools/py/deepmd_resident.py"
-spec = importlib.util.spec_from_file_location("deepmd_resident_cli", MODULE)
-resident_cli = importlib.util.module_from_spec(spec)
-# These CPU output tests do not need the optional Triton neighbor kernels.
-with patch.dict(
-    sys.modules,
-    {"ipi.pes.dp_tools.resident_neighbors": SimpleNamespace(ResidentNeighbors=None)},
-):
-    spec.loader.exec_module(resident_cli)
+from ipi.pes.dp_tools import resident_cli
 
 
 class Event:
@@ -37,12 +24,16 @@ def test_writer_order_and_checkpoint(tmp_path):
                     Event(),
                     step,
                     torch.arange(7, dtype=torch.float64),
+                    torch.arange(9).reshape(3, 3) if step == 2 else None,
                     None,
                     {"state": {"step": step}},
                 )
             )
         writer.close()
-    assert [json.loads(line)["step"] for line in log.read_text().splitlines()] == [1, 2]
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [row["step"] for row in records] == [1, 2]
+    assert "centroid_total_eV_A_per_fs" not in records[0]
+    assert records[1]["centroid_total_eV_A_per_fs"] == [6, 7, 8]
     assert torch.load(checkpoint, weights_only=True)["state"]["step"] == 2
     resident_cli.check_resume_log(log, 2)
     with pytest.raises(ValueError, match="beyond checkpoint"):
@@ -54,6 +45,8 @@ def test_writer_error_is_reported(tmp_path):
         writer = resident_cli.OutputWriter(out, tmp_path / "checkpoint")
         with pytest.raises(RuntimeError, match="asynchronous output failed"):
             try:
-                writer.submit((Event(), 1, torch.full((7,), float("nan")), None, None))
+                writer.submit(
+                    (Event(), 1, torch.full((7,), float("nan")), None, None, None)
+                )
             finally:
                 writer.close()
